@@ -357,6 +357,9 @@ export default appContextComponent({ draggable, PriorityList })
           <el-form-item label="RPC Token"><el-input v-model="downloaderForm.token" show-password placeholder="留空自动生成" /></el-form-item>
         </div>
       </template>
+      <template v-if="['managed_aria2', 'aria2'].includes(downloaderForm.type)">
+        <el-form-item label="下载代理"><el-input v-model="downloaderForm.proxy" placeholder="留空使用全局代理，例如 http://127.0.0.1:7890" /></el-form-item>
+      </template>
       <template v-if="downloaderForm.type === 'pikpak_rclone'">
         <div class="form-row">
           <el-form-item label="rclone remote"><el-input v-model="downloaderForm.rclone_remote" placeholder="pikpak" /></el-form-item>
