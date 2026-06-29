@@ -107,19 +107,28 @@ def _executable_name() -> str:
     return "aria2c.exe" if os.name == "nt" else "aria2c"
 
 
-def bundled_aria2c_path() -> Path | None:
+def _bundled_candidates() -> list[Path]:
     name = _executable_name()
     project_root = APP_DIR.parent.parent
-    candidates = [
+    return [
         project_root / "bin" / "aria2" / name,
         APP_DIR.parent / "bin" / "aria2" / name,
         APP_DIR / "bin" / "aria2" / name,
     ]
-    for candidate in candidates:
+
+
+def bundled_aria2c_path() -> Path | None:
+    for candidate in _bundled_candidates():
         if candidate.exists() and candidate.is_file():
             return candidate
     external = shutil.which("aria2c")
     return Path(external) if external else None
+
+
+def aria2c_search_report() -> str:
+    candidates = [str(path) for path in _bundled_candidates()]
+    candidates.append(f"PATH:{shutil.which('aria2c') or '-'}")
+    return "; ".join(candidates)
 
 
 async def _rpc_call(url: str, token: str, method: str, params: list[Any] | None = None, timeout: float = 2.0) -> Any:
@@ -185,7 +194,7 @@ async def ensure_running(settings: dict[str, str]) -> None:
     url = str(active.get("rpc_url") or f"http://127.0.0.1:{port}/jsonrpc")
     exe = bundled_aria2c_path()
     if not exe:
-        raise RuntimeError("内置 aria2c 不存在，请确认 bin/aria2/aria2c 已随应用打包")
+        raise RuntimeError(f"内置 aria2c 不存在，已搜索: {aria2c_search_report()}")
     signature = (str(exe.resolve()), port, token, str(root))
     async with _lock:
         global _process, _signature, _runtime_rpc

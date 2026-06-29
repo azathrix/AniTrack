@@ -42,7 +42,7 @@ WORKDIR /app
 
 COPY backend/requirements.txt .
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl unzip ca-certificates \
+    && apt-get install -y --no-install-recommends curl unzip ca-certificates aria2 \
     && curl -fL --retry 3 --retry-delay 3 --connect-timeout 20 \
         -o /tmp/rclone.zip https://downloads.rclone.org/rclone-current-linux-amd64.zip \
     && unzip -q /tmp/rclone.zip -d /tmp \
