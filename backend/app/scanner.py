@@ -319,7 +319,6 @@ def release_priority_key(row: dict, settings: dict[str, str]) -> tuple:
 
 def release_has_downstream(conn, release_id: int) -> bool:
     checks = [
-        "download_jobs",
         "download_artifacts",
         "local_assets",
     ]
@@ -730,10 +729,6 @@ def upsert_release(item: ParsedRelease, metadata: dict | None = None) -> tuple[i
         )
         conn.execute(
             "UPDATE local_assets SET entry_id=? WHERE release_id=?",
-            (entry_id, release_id),
-        )
-        conn.execute(
-            "UPDATE download_jobs SET entry_id=? WHERE release_id=?",
             (entry_id, release_id),
         )
         sync_episode_resource_for_release(conn, int(release_id), ts)

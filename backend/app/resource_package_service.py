@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import re
 import shutil
 from pathlib import Path
@@ -18,8 +17,9 @@ from .downloader_service import (
     remote_file_id,
     settings_for_attempt,
     settings_for_provider,
-    submit_download,
 )
+from .download_task_service import create_download_task
+from .download_worker_service import trigger_download_worker
 from .library import cn_number_to_int, expected_local_episode_path
 from .nfo_service import generate_jellyfin_nfo_for_entry
 from .parser import clean_name, parse_episode
@@ -30,13 +30,8 @@ from .utils import row_to_dict
 
 VIDEO_SUFFIXES = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".flv", ".webm"}
 SUBTITLE_SUFFIXES = {".ass", ".srt", ".ssa", ".vtt", ".sup", ".sub"}
-PACKAGE_SCAN_POLL_ATTEMPTS = 24
-PACKAGE_SCAN_POLL_INTERVAL_SECONDS = 15
 PACKAGE_AUTO_MATCH_THRESHOLD = 0.7
 PACKAGE_AUTO_CREATE_THRESHOLD = 0.85
-
-_active_package_tasks: dict[int, asyncio.Task] = {}
-
 
 def _compact_text(value: str) -> str:
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", (value or "").lower())
@@ -237,13 +232,15 @@ def create_package_from_discovery(result_id: int, payload: DiscoveryPackageDownl
     entry = _ensure_entry_for_package(payload)
     entry_id = int(entry.get("id") or 0)
     work_id = int(entry.get("work_id") or 0)
+    download_group_id = ""
+    queued_items: list[dict[str, Any]] = []
     with connect() as conn:
         conn.execute(
             """
             INSERT INTO resource_packages
-              (entry_id, work_id, result_id, search_id, title, media_type, provider, status, match_status,
+              (entry_id, work_id, result_id, search_id, title, media_type, provider, download_group_id, status, match_status,
                total_resources, completed_resources, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'pending', ?, 0, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, '', 'queued', 'pending', ?, 0, ?, ?)
             """,
             (
                 entry_id,
@@ -259,10 +256,11 @@ def create_package_from_discovery(result_id: int, payload: DiscoveryPackageDownl
             ),
         )
         package_id = int(conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"])
+        download_group_id = f"resource_package:{package_id}"
         base_dir = _package_base_dir(settings, entry_id, package_id, work_id)
         conn.execute(
-            "UPDATE resource_packages SET target_dir=?, updated_at=? WHERE id=?",
-            (base_dir, ts, package_id),
+            "UPDATE resource_packages SET target_dir=?, download_group_id=?, updated_at=? WHERE id=?",
+            (base_dir, download_group_id, ts, package_id),
         )
         for resource in resources:
             conn.execute(
@@ -285,113 +283,51 @@ def create_package_from_discovery(result_id: int, payload: DiscoveryPackageDownl
                 "UPDATE resource_package_items SET target_dir=?, updated_at=? WHERE id=?",
                 (_child_dir(base_dir, item_id), ts, item_id),
             )
+            queued_items.append(
+                {
+                    "item_id": item_id,
+                    "source_ref": resource.get("resource_ref") or "",
+                    "source_title": resource.get("source_title") or "",
+                    "target_dir": _child_dir(base_dir, item_id),
+                }
+            )
         package_row = conn.execute("SELECT * FROM resource_packages WHERE id=?", (package_id,)).fetchone()
         if package_row:
             _prepare_initial_target_entries(conn, row_to_dict(package_row), result, resources, entry)
-    trigger_package_download(package_id)
-    return package_detail(package_id)
-
-
-def trigger_package_download(package_id: int) -> None:
-    if package_id <= 0:
-        return
-    task = _active_package_tasks.get(package_id)
-    if task and not task.done():
-        return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    task = loop.create_task(run_package_download(package_id))
-    _active_package_tasks[package_id] = task
-    task.add_done_callback(lambda finished, key=package_id: _active_package_tasks.pop(key, None))
-
-
-async def run_package_download(package_id: int) -> None:
-    with connect() as conn:
-        package = conn.execute("SELECT * FROM resource_packages WHERE id=?", (package_id,)).fetchone()
-        items = conn.execute("SELECT * FROM resource_package_items WHERE package_id=? ORDER BY id", (package_id,)).fetchall()
-    if not package:
-        return
-    settings = settings_for_provider(get_settings(), str(package["provider"] or ""))
-    ts = now()
+    for item in queued_items:
+        task_result = create_download_task(
+            kind="resource_package",
+            source_ref=str(item["source_ref"] or ""),
+            target_dir=str(item["target_dir"] or ""),
+            title=str(item["source_title"] or title),
+            group_id=download_group_id,
+            user_key=f"resource_package:{package_id}:{int(item['item_id'])}",
+            callback_topic="resource_package.download",
+            userdata={
+                "kind": "resource_package",
+                "package_id": package_id,
+                "item_id": int(item["item_id"]),
+                "entry_id": entry_id,
+                "work_id": work_id,
+            },
+        )
+        task = task_result.get("task") or {}
+        with connect() as conn:
+            conn.execute(
+                """
+                UPDATE resource_package_items
+                SET download_task_id=?, status='queued', updated_at=?
+                WHERE id=? AND package_id=?
+                """,
+                (int(task.get("id") or 0), now(), int(item["item_id"]), package_id),
+            )
     with connect() as conn:
         conn.execute(
             "UPDATE resource_packages SET status='downloading', last_error='', updated_at=? WHERE id=?",
-            (ts, package_id),
-        )
-    completed = 0
-    for item in items:
-        item_id = int(item["id"] or 0)
-        source = str(item["source_ref"] or "")
-        target_dir = str(item["target_dir"] or "")
-        try:
-            with connect() as conn:
-                conn.execute(
-                    "UPDATE resource_package_items SET status='submitting', last_error='', updated_at=? WHERE id=?",
-                    (now(), item_id),
-                )
-            result = await submit_download(settings, source, target_dir, "")
-            submission_id = str(result.get("task_id") or result.get("id") or "") if isinstance(result, dict) else ""
-            provider_file_id = str(result.get("file_id") or result.get("id") or "") if isinstance(result, dict) else ""
-            with connect() as conn:
-                conn.execute(
-                    """
-                    UPDATE resource_package_items
-                    SET status='downloading', submission_id=?, provider_file_id=?, updated_at=?
-                    WHERE id=?
-                    """,
-                    (submission_id, provider_file_id, now(), item_id),
-                )
-            completed += 1
-        except Exception as exc:
-            message = str(exc)[:2000]
-            log("error", f"资源包下载提交失败: package_id={package_id} item_id={item_id} error={message}")
-            with connect() as conn:
-                conn.execute(
-                    "UPDATE resource_package_items SET status='failed', last_error=?, updated_at=? WHERE id=?",
-                    (message, now(), item_id),
-                )
-    status = "downloading" if completed else "failed"
-    with connect() as conn:
-        conn.execute(
-            """
-            UPDATE resource_packages
-            SET status=?, completed_resources=?, last_error=CASE WHEN ?=0 THEN '资源包下载提交失败' ELSE '' END, updated_at=?
-            WHERE id=?
-            """,
-            (status, completed, completed, now(), package_id),
-        )
-    if completed:
-        await wait_for_package_files(package_id)
-
-
-async def wait_for_package_files(package_id: int) -> int:
-    for attempt in range(PACKAGE_SCAN_POLL_ATTEMPTS):
-        try:
-            detail = await scan_package_async(package_id)
-        except Exception as exc:
-            log("warn", f"资源包扫描等待失败: package_id={package_id} attempt={attempt + 1} error={str(exc)[:1000]}")
-            detail = {}
-        files = detail.get("files") or []
-        if files:
-            return len(files)
-        if attempt < PACKAGE_SCAN_POLL_ATTEMPTS - 1:
-            await asyncio.sleep(PACKAGE_SCAN_POLL_INTERVAL_SECONDS)
-    with connect() as conn:
-        conn.execute(
-            """
-            UPDATE resource_packages
-            SET status='downloading',
-                match_status='pending',
-                last_error='离线下载已提交，暂未发现文件；请稍后手动扫描资源包',
-                updated_at=?
-            WHERE id=?
-            """,
             (now(), package_id),
         )
-    return 0
-
+    trigger_download_worker(delay=0)
+    return package_detail(package_id)
 
 def list_entry_packages(entry_id: int) -> dict[str, Any]:
     with connect() as conn:
@@ -548,13 +484,22 @@ def package_detail(package_id: int) -> dict[str, Any]:
             (package_id,),
         ).fetchall()
         target_entries = _target_entries_for_package(conn, package)
+        active = conn.execute(
+            """
+            SELECT 1
+            FROM download_tasks
+            WHERE group_id=? AND status IN ('pending','submitting','downloading')
+            LIMIT 1
+            """,
+            (str(package.get("download_group_id") or f"resource_package:{package_id}"),),
+        ).fetchone()
     return {
         "package": package,
         "entry": row_to_dict(entry),
         "items": [row_to_dict(row) for row in items],
         "files": [row_to_dict(row) for row in files],
         "target_entries": target_entries,
-        "active": package_id in _active_package_tasks,
+        "active": bool(active),
     }
 
 

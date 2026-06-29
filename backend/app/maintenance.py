@@ -85,7 +85,9 @@ def diagnostics() -> dict[str, Any]:
             "rss_candidates",
             "rss_subscriptions",
             "processing_cache",
-            "download_jobs",
+            "download_tasks",
+            "download_task_files",
+            "download_task_events",
             "download_artifacts",
             "sync_rules",
             "local_assets",
@@ -110,7 +112,9 @@ def clear_runtime_data() -> None:
             "local_assets",
             "sync_rules",
             "download_artifacts",
-            "download_jobs",
+            "download_tasks",
+            "download_task_files",
+            "download_task_events",
             "episode_subtitles",
             "episode_resources",
             "rss_candidates",
@@ -128,7 +132,7 @@ def clear_runtime_data() -> None:
         except sqlite3.Error:
             pass
         conn.execute(
-            "DELETE FROM sqlite_sequence WHERE name IN ('calendar_entries','local_assets','sync_rules','download_artifacts','download_jobs','episode_subtitles','episode_resources','rss_candidates','processing_cache','library_entries','seasonal_entries','entries','works','releases','episodes','series')"
+            "DELETE FROM sqlite_sequence WHERE name IN ('calendar_entries','local_assets','sync_rules','download_artifacts','download_tasks','download_task_files','download_task_events','episode_subtitles','episode_resources','rss_candidates','processing_cache','library_entries','seasonal_entries','entries','works','releases','episodes','series')"
         )
         conn.execute(
             "INSERT INTO settings (key, value) VALUES ('runtime_generation', ?) "
@@ -353,7 +357,7 @@ def cleanup_invalid_episode_data() -> dict[str, Any]:
         "episode_subtitles": 0,
         "releases": 0,
         "episodes": 0,
-        "download_jobs": 0,
+        "download_tasks": 0,
         "download_artifacts": 0,
         "local_assets": 0,
         "rss_candidates": 0,
@@ -389,7 +393,15 @@ def cleanup_invalid_episode_data() -> dict[str, Any]:
                 """
             )
         )
-        summary["download_jobs"] += count_changes(conn.execute("DELETE FROM download_jobs WHERE episode_number <= 0"))
+        summary["download_tasks"] += count_changes(
+            conn.execute(
+                """
+                DELETE FROM download_tasks
+                WHERE kind='episode'
+                  AND (userdata_json='' OR userdata_json NOT LIKE '%"episode_number"%')
+                """
+            )
+        )
         summary["download_artifacts"] += count_changes(conn.execute("DELETE FROM download_artifacts WHERE episode_number <= 0"))
         summary["local_assets"] += count_changes(conn.execute("DELETE FROM local_assets WHERE episode_number <= 0"))
         summary["releases"] += count_changes(conn.execute("DELETE FROM releases WHERE episode_number <= 0"))
@@ -407,7 +419,7 @@ def cleanup_invalid_episode_data() -> dict[str, Any]:
     message = (
         f"无效集数数据清理完成: 资源 {summary['episode_resources']} 条，"
         f"发布 {summary['releases']} 条，字幕 {summary['episode_subtitles']} 条，"
-        f"下载记录 {summary['download_jobs'] + summary['download_artifacts'] + summary['local_assets']} 条"
+        f"下载记录 {summary['download_tasks'] + summary['download_artifacts'] + summary['local_assets']} 条"
     )
     log("info", message)
     return {"status": "completed", "message": message, **summary}
@@ -481,9 +493,10 @@ def migrate_episode_model() -> dict[str, Any]:
               ORDER BY CASE status WHEN 'synced' THEN 0 ELSE 1 END, updated_at DESC, id DESC
               LIMIT 1
             )
-            LEFT JOIN download_jobs dj ON dj.id=(
-              SELECT id FROM download_jobs
-              WHERE entry_id=ep.entry_id AND episode_number=ep.episode_number
+            LEFT JOIN download_tasks dj ON dj.id=(
+              SELECT id FROM download_tasks
+              WHERE kind='episode'
+                AND user_key LIKE ('episode:' || ep.entry_id || ':' || ep.episode_number || ':%')
               ORDER BY updated_at DESC, id DESC
               LIMIT 1
             )

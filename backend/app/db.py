@@ -519,6 +519,7 @@ def init_db() -> None:
                 media_type TEXT NOT NULL DEFAULT 'anime',
                 provider TEXT NOT NULL DEFAULT '',
                 target_dir TEXT NOT NULL DEFAULT '',
+                download_group_id TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'queued',
                 match_status TEXT NOT NULL DEFAULT 'pending',
                 total_resources INTEGER NOT NULL DEFAULT 0,
@@ -537,8 +538,7 @@ def init_db() -> None:
                 source_ref TEXT NOT NULL DEFAULT '',
                 source_title TEXT NOT NULL DEFAULT '',
                 target_dir TEXT NOT NULL DEFAULT '',
-                submission_id TEXT NOT NULL DEFAULT '',
-                provider_file_id TEXT NOT NULL DEFAULT '',
+                download_task_id INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'queued',
                 last_error TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
@@ -584,39 +584,63 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS download_jobs (
+            CREATE TABLE IF NOT EXISTS download_tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                series_id INTEGER NOT NULL,
-                entry_id INTEGER NOT NULL DEFAULT 0,
-                episode_resource_id INTEGER NOT NULL DEFAULT 0,
-                episode_id INTEGER NOT NULL DEFAULT 0,
-                episode_number INTEGER NOT NULL,
-                release_id INTEGER NOT NULL,
-                provider TEXT NOT NULL DEFAULT 'pikpak',
+                user_key TEXT NOT NULL DEFAULT '',
+                group_id TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'generic',
+                title TEXT NOT NULL DEFAULT '',
+                source_ref TEXT NOT NULL DEFAULT '',
+                source_type TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
                 provider_index INTEGER NOT NULL DEFAULT 0,
                 provider_key TEXT NOT NULL DEFAULT '',
-                download_task_id INTEGER NOT NULL DEFAULT 0,
+                backend TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending',
                 phase TEXT NOT NULL DEFAULT 'pending',
                 attempts INTEGER NOT NULL DEFAULT 0,
                 submission_id TEXT NOT NULL DEFAULT '',
                 provider_file_id TEXT NOT NULL DEFAULT '',
                 target_dir TEXT NOT NULL DEFAULT '',
+                target_name TEXT NOT NULL DEFAULT '',
                 remote_path TEXT NOT NULL DEFAULT '',
-                target_local_path TEXT NOT NULL DEFAULT '',
-                normalized_name TEXT NOT NULL DEFAULT '',
-                source_ref TEXT NOT NULL DEFAULT '',
-                media_type TEXT NOT NULL DEFAULT 'anime',
+                callback_topic TEXT NOT NULL DEFAULT '',
+                userdata_json TEXT NOT NULL DEFAULT '{}',
                 retry_after TEXT NOT NULL DEFAULT '',
                 last_error TEXT NOT NULL DEFAULT '',
                 progress INTEGER NOT NULL DEFAULT 0,
                 progress_text TEXT NOT NULL DEFAULT '',
                 total_size INTEGER NOT NULL DEFAULT 0,
                 downloaded_size INTEGER NOT NULL DEFAULT 0,
+                speed_bytes INTEGER NOT NULL DEFAULT 0,
+                eta_seconds INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 last_seen_at TEXT NOT NULL DEFAULT '',
-                UNIQUE(entry_id, episode_number, provider)
+                UNIQUE(user_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS download_task_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                provider_file_id TEXT NOT NULL DEFAULT '',
+                file_path TEXT NOT NULL DEFAULT '',
+                file_name TEXT NOT NULL DEFAULT '',
+                size INTEGER NOT NULL DEFAULT 0,
+                selected INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(task_id, file_path)
+            );
+
+            CREATE TABLE IF NOT EXISTS download_task_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL DEFAULT 0,
+                group_id TEXT NOT NULL DEFAULT '',
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                consumed_at TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS download_artifacts (
@@ -1008,39 +1032,69 @@ def migrate(conn: sqlite3.Connection) -> None:
         )
     conn.execute(
         """
-        CREATE TABLE IF NOT EXISTS download_jobs (
+        CREATE TABLE IF NOT EXISTS download_tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            series_id INTEGER NOT NULL,
-            entry_id INTEGER NOT NULL DEFAULT 0,
-            episode_resource_id INTEGER NOT NULL DEFAULT 0,
-            episode_id INTEGER NOT NULL DEFAULT 0,
-            episode_number INTEGER NOT NULL,
-            release_id INTEGER NOT NULL,
-            provider TEXT NOT NULL DEFAULT 'pikpak',
+            user_key TEXT NOT NULL DEFAULT '',
+            group_id TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'generic',
+            title TEXT NOT NULL DEFAULT '',
+            source_ref TEXT NOT NULL DEFAULT '',
+            source_type TEXT NOT NULL DEFAULT '',
+            provider TEXT NOT NULL DEFAULT '',
             provider_index INTEGER NOT NULL DEFAULT 0,
             provider_key TEXT NOT NULL DEFAULT '',
-            download_task_id INTEGER NOT NULL DEFAULT 0,
+            backend TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'pending',
             phase TEXT NOT NULL DEFAULT 'pending',
             attempts INTEGER NOT NULL DEFAULT 0,
             submission_id TEXT NOT NULL DEFAULT '',
             provider_file_id TEXT NOT NULL DEFAULT '',
             target_dir TEXT NOT NULL DEFAULT '',
+            target_name TEXT NOT NULL DEFAULT '',
             remote_path TEXT NOT NULL DEFAULT '',
-            target_local_path TEXT NOT NULL DEFAULT '',
-            normalized_name TEXT NOT NULL DEFAULT '',
-            source_ref TEXT NOT NULL DEFAULT '',
-            media_type TEXT NOT NULL DEFAULT 'anime',
+            callback_topic TEXT NOT NULL DEFAULT '',
+            userdata_json TEXT NOT NULL DEFAULT '{}',
             retry_after TEXT NOT NULL DEFAULT '',
             last_error TEXT NOT NULL DEFAULT '',
             progress INTEGER NOT NULL DEFAULT 0,
             progress_text TEXT NOT NULL DEFAULT '',
             total_size INTEGER NOT NULL DEFAULT 0,
             downloaded_size INTEGER NOT NULL DEFAULT 0,
+            speed_bytes INTEGER NOT NULL DEFAULT 0,
+            eta_seconds INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             last_seen_at TEXT NOT NULL DEFAULT '',
-            UNIQUE(entry_id, episode_number, provider)
+            UNIQUE(user_key)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS download_task_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL,
+            provider_file_id TEXT NOT NULL DEFAULT '',
+            file_path TEXT NOT NULL DEFAULT '',
+            file_name TEXT NOT NULL DEFAULT '',
+            size INTEGER NOT NULL DEFAULT 0,
+            selected INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(task_id, file_path)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS download_task_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER NOT NULL DEFAULT 0,
+            group_id TEXT NOT NULL DEFAULT '',
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            consumed_at TEXT NOT NULL DEFAULT ''
         )
         """
     )
@@ -1226,6 +1280,7 @@ def migrate(conn: sqlite3.Connection) -> None:
             media_type TEXT NOT NULL DEFAULT 'anime',
             provider TEXT NOT NULL DEFAULT '',
             target_dir TEXT NOT NULL DEFAULT '',
+            download_group_id TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'queued',
             match_status TEXT NOT NULL DEFAULT 'pending',
             total_resources INTEGER NOT NULL DEFAULT 0,
@@ -1244,8 +1299,7 @@ def migrate(conn: sqlite3.Connection) -> None:
             source_ref TEXT NOT NULL DEFAULT '',
             source_title TEXT NOT NULL DEFAULT '',
             target_dir TEXT NOT NULL DEFAULT '',
-            submission_id TEXT NOT NULL DEFAULT '',
-            provider_file_id TEXT NOT NULL DEFAULT '',
+            download_task_id INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'queued',
             last_error TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
@@ -1278,6 +1332,8 @@ def migrate(conn: sqlite3.Connection) -> None:
         """
     )
     ensure_column(conn, "resource_packages", "work_id", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(conn, "resource_packages", "download_group_id", "TEXT NOT NULL DEFAULT ''")
+    ensure_column(conn, "resource_package_items", "download_task_id", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, "resource_package_files", "provider_file_id", "TEXT NOT NULL DEFAULT ''")
     ensure_column(conn, "resource_package_files", "target_entry_id", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, "resource_package_files", "inferred_season_number", "INTEGER NOT NULL DEFAULT 0")
@@ -1367,44 +1423,42 @@ def migrate(conn: sqlite3.Connection) -> None:
     for column, ddl in episode_additions.items():
         if column not in episode_columns:
             conn.execute(f"ALTER TABLE episodes ADD COLUMN {column} {ddl}")
-    for table in ["download_jobs", "download_artifacts", "sync_rules", "local_assets"]:
+    conn.execute("DROP TABLE IF EXISTS download_jobs")
+    for table in ["download_artifacts", "sync_rules", "local_assets"]:
         columns = {
             row["name"]
             for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
         }
         if "entry_id" not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN entry_id INTEGER NOT NULL DEFAULT 0")
-        if table == "download_jobs":
-            additions = {
-                "episode_resource_id": "INTEGER NOT NULL DEFAULT 0",
-                "episode_id": "INTEGER NOT NULL DEFAULT 0",
-                "media_type": "TEXT NOT NULL DEFAULT 'anime'",
-                "provider_index": "INTEGER NOT NULL DEFAULT 0",
-                "provider_key": "TEXT NOT NULL DEFAULT ''",
-                "phase": "TEXT NOT NULL DEFAULT 'pending'",
-                "source_ref": "TEXT NOT NULL DEFAULT ''",
-                "remote_path": "TEXT NOT NULL DEFAULT ''",
-                "target_local_path": "TEXT NOT NULL DEFAULT ''",
-                "total_size": "INTEGER NOT NULL DEFAULT 0",
-                "downloaded_size": "INTEGER NOT NULL DEFAULT 0",
-            }
-            for column, ddl in additions.items():
-                if column not in columns:
-                    conn.execute(f"ALTER TABLE download_jobs ADD COLUMN {column} {ddl}")
-            if "progress" not in columns:
-                conn.execute("ALTER TABLE download_jobs ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
-            if "progress_text" not in columns:
-                conn.execute("ALTER TABLE download_jobs ADD COLUMN progress_text TEXT NOT NULL DEFAULT ''")
     conn.execute(
         """
-        CREATE INDEX IF NOT EXISTS idx_download_jobs_entry_episode_status
-        ON download_jobs(entry_id, episode_number, status)
+        CREATE INDEX IF NOT EXISTS idx_download_tasks_status
+        ON download_tasks(status, updated_at)
         """
     )
     conn.execute(
         """
-        CREATE INDEX IF NOT EXISTS idx_download_jobs_resource
-        ON download_jobs(episode_resource_id)
+        CREATE INDEX IF NOT EXISTS idx_download_tasks_group
+        ON download_tasks(group_id, status, updated_at)
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_download_tasks_kind
+        ON download_tasks(kind, status, updated_at)
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_download_task_files_task
+        ON download_task_files(task_id)
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_download_task_events_task
+        ON download_task_events(task_id, event_type)
         """
     )
     ensure_pipeline_runtime(conn)
@@ -1429,7 +1483,6 @@ def merge_duplicate_series(conn: sqlite3.Connection) -> None:
             conn.execute("UPDATE releases SET series_id=? WHERE series_id=?", (keep_id, old_id))
             conn.execute("UPDATE download_artifacts SET series_id=? WHERE series_id=?", (keep_id, old_id))
             conn.execute("UPDATE local_assets SET series_id=? WHERE series_id=?", (keep_id, old_id))
-            conn.execute("UPDATE download_jobs SET series_id=? WHERE series_id=?", (keep_id, old_id))
             conn.execute(
                 """
                 INSERT INTO sync_rules
@@ -1466,7 +1519,6 @@ def merge_duplicate_series(conn: sqlite3.Connection) -> None:
                         ep["updated_at"],
                     ),
             )
-            conn.execute("UPDATE download_jobs SET series_id=? WHERE series_id=?", (keep_id, old_id))
             conn.execute("DELETE FROM episodes WHERE series_id=?", (old_id,))
             conn.execute("DELETE FROM sync_rules WHERE series_id=?", (old_id,))
             conn.execute("DELETE FROM series WHERE id=?", (old_id,))

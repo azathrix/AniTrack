@@ -24,9 +24,9 @@ async def process_selection(context: ProcessorContext, payload: dict) -> Process
     release_rows = {}
     if release_ids:
         with connect() as conn:
-            from ..media_service import reset_orphaned_download_jobs_in_conn
+            from ..media_service import reset_orphaned_download_tasks_in_conn
 
-            reset_count = reset_orphaned_download_jobs_in_conn(conn, entry_id)
+            reset_count = reset_orphaned_download_tasks_in_conn(conn, entry_id)
             if reset_count:
                 log("warn", f"自动选集前已释放中断下载状态: entry_id={entry_id} count={reset_count}")
             placeholders = ",".join("?" for _ in release_ids)
@@ -44,9 +44,9 @@ async def process_selection(context: ProcessorContext, payload: dict) -> Process
                   ) AS completed_local,
                   EXISTS(
                     SELECT 1
-                    FROM download_jobs dj
-                    WHERE dj.entry_id=r.entry_id
-                      AND dj.episode_number=r.episode_number
+                    FROM download_tasks dj
+                    WHERE dj.kind='episode'
+                      AND dj.user_key LIKE ('episode:' || r.entry_id || ':' || r.episode_number || ':%')
                       AND dj.status IN ({active_placeholders})
                     LIMIT 1
                   ) AS active_download,

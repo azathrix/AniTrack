@@ -5,7 +5,7 @@ from typing import Any
 
 from .database import connect
 from .db import log, now
-from .download_task_service import list_download_tasks, queue_download_for_episode, queue_download_for_release
+from .download_task_service import list_download_tasks, load_userdata
 from .runtime_store import runtime_store
 
 
@@ -117,7 +117,7 @@ def list_tasks(task_type: str = "") -> list[dict[str, Any]]:
                     "raw_id": item["id"],
                     "type": "download",
                     "type_name": TASK_TYPE_LABELS["download"],
-                    "title": f"{item.get('display_title') or '-'} 第{item.get('episode_number') or '-'}集",
+                    "title": item.get("display_title") or "-",
                     "status": item.get("status") or "",
                     "status_text": item.get("status_text") or "",
                     "progress": int(item.get("progress") or 0),
@@ -128,9 +128,6 @@ def list_tasks(task_type: str = "") -> list[dict[str, Any]]:
                     "episode_number": item.get("episode_number") or "",
                 }
             )
-        from .resource_package_service import list_resource_package_tasks
-
-        rows.extend(list_resource_package_tasks())
     rows.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
     return rows[:500]
 
@@ -164,44 +161,38 @@ async def cancel_task(task_id: str) -> bool:
         return await cancel_operation(int(raw))
     if kind == "download" and raw.isdigit():
         from .download_worker_service import cancel_download_job_worker
-        from .pipeline_orchestrator import cancel_active_processor_tasks
-        from .runtime_service import DOWNLOAD_RUNTIME_PROCESSORS
 
         job_id = int(raw)
         cancel_download_job_worker(job_id)
         with connect() as conn:
-            row = conn.execute("SELECT * FROM download_jobs WHERE id=?", (job_id,)).fetchone()
+            row = conn.execute("SELECT * FROM download_tasks WHERE id=?", (job_id,)).fetchone()
             if not row:
                 return False
-            entry_id = int(row["entry_id"] or 0)
-            episode_number = int(row["episode_number"] or 0)
-            target_local_path = str(row["target_local_path"] or "")
+            userdata = load_userdata(str(row["userdata_json"] or ""))
+            entry_id = int(userdata.get("entry_id") or 0)
+            episode_number = int(userdata.get("episode_number") or 0)
+            target_local_path = str(userdata.get("target_local_path") or "")
             conn.execute(
                 """
-                UPDATE download_jobs
+                UPDATE download_tasks
                 SET status='cancelled', phase='cancelled', last_error='用户取消任务', retry_after='', updated_at=?
                 WHERE id=?
                 """,
                 (now(), job_id),
             )
-            conn.execute(
-                """
-                UPDATE episode_resources
-                SET status='cancelled', updated_at=?
-                WHERE entry_id=? AND episode_number=? AND selected=1 AND downloaded=0
-                """,
-                (now(), entry_id, episode_number),
-            )
-            conn.execute(
-                "UPDATE episodes SET status_note='下载任务已取消', updated_at=? WHERE entry_id=? AND episode_number=?",
-                (now(), entry_id, episode_number),
-            )
-        await runtime_store.cancel_episode_tasks(entry_id, episode_number, DOWNLOAD_RUNTIME_PROCESSORS)
-        await cancel_active_processor_tasks(
-            DOWNLOAD_RUNTIME_PROCESSORS,
-            entry_id=entry_id,
-            episode_number=episode_number,
-        )
+            if entry_id > 0 and episode_number > 0:
+                conn.execute(
+                    """
+                    UPDATE episode_resources
+                    SET status='cancelled', updated_at=?
+                    WHERE entry_id=? AND episode_number=? AND selected=1 AND downloaded=0
+                    """,
+                    (now(), entry_id, episode_number),
+                )
+                conn.execute(
+                    "UPDATE episodes SET status_note='下载任务已取消', updated_at=? WHERE entry_id=? AND episode_number=?",
+                    (now(), entry_id, episode_number),
+                )
         if target_local_path:
             partial_path = Path(target_local_path).with_name(f"{Path(target_local_path).name}.anitrack.part")
             try:
@@ -224,7 +215,7 @@ async def pause_task(task_id: str) -> bool:
     if kind == "download" and raw.isdigit():
         with connect() as conn:
             conn.execute(
-                "UPDATE download_jobs SET status='paused', phase='paused', progress_text='已暂停', updated_at=? WHERE id=?",
+                "UPDATE download_tasks SET status='paused', phase='paused', progress_text='已暂停', updated_at=? WHERE id=?",
                 (now(), int(raw)),
             )
         return True
@@ -239,7 +230,7 @@ async def resume_task(task_id: str) -> bool:
         with connect() as conn:
             conn.execute(
                 """
-                UPDATE download_jobs
+                UPDATE download_tasks
                 SET status='pending', phase='pending', progress=0, progress_text='排队中', updated_at=?
                 WHERE id=? AND status='paused'
                 """,
@@ -260,18 +251,17 @@ async def retry_task(task_id: str) -> bool:
         from .download_worker_service import trigger_download_worker
 
         with connect() as conn:
-            row = conn.execute("SELECT release_id, episode_id FROM download_jobs WHERE id=?", (int(raw),)).fetchone()
-        if not row:
-            return False
-        release_id = int(row["release_id"] or 0)
-        episode_id = int(row["episode_id"] or 0)
-        queued = (
-            queue_download_for_episode(episode_id, reset_cancelled=True)
-            if episode_id > 0
-            else queue_download_for_release(release_id, reset_cancelled=True)
-        )
-        if not queued.get("queued") and queued.get("reason") != "已有活跃下载任务":
-            return False
+            cursor = conn.execute(
+                """
+                UPDATE download_tasks
+                SET status='pending', phase='pending', attempts=0, submission_id='', provider_file_id='',
+                    retry_after='', last_error='', progress=0, progress_text='排队中', updated_at=?
+                WHERE id=? AND status IN ('failed','cancelled','paused')
+                """,
+                (now(), int(raw)),
+            )
+            if cursor.rowcount == 0:
+                return False
         trigger_download_worker(delay=0)
         return True
     return False
@@ -285,7 +275,12 @@ async def delete_task(task_id: str) -> bool:
         return runtime_store.delete_operation_sync(int(raw))
     if kind == "download" and raw.isdigit():
         with connect() as conn:
-            conn.execute("DELETE FROM download_jobs WHERE id=? AND status NOT IN ('submitting','remote_downloading','local_copying')", (int(raw),))
+            row = conn.execute("SELECT status FROM download_tasks WHERE id=?", (int(raw),)).fetchone()
+            if row and str(row["status"] or "") in {"pending", "submitting", "downloading"}:
+                return False
+            conn.execute("DELETE FROM download_task_files WHERE task_id=?", (int(raw),))
+            conn.execute("DELETE FROM download_task_events WHERE task_id=?", (int(raw),))
+            conn.execute("DELETE FROM download_tasks WHERE id=?", (int(raw),))
         return True
     return False
 
@@ -294,7 +289,12 @@ async def clear_completed_tasks() -> dict[str, int]:
     runtime_count = await runtime_store.clear_completed_tasks()
     operation_count = runtime_store.clear_finished_operations_sync()
     with connect() as conn:
-        cursor = conn.execute("DELETE FROM download_jobs WHERE status IN ('completed', 'cancelled')")
+        rows = conn.execute("SELECT id FROM download_tasks WHERE status IN ('completed', 'cancelled')").fetchall()
+        ids = [int(row["id"] or 0) for row in rows]
+        for task_id in ids:
+            conn.execute("DELETE FROM download_task_files WHERE task_id=?", (task_id,))
+            conn.execute("DELETE FROM download_task_events WHERE task_id=?", (task_id,))
+        cursor = conn.execute("DELETE FROM download_tasks WHERE status IN ('completed', 'cancelled')")
         download_count = cursor.rowcount if cursor.rowcount is not None else 0
     total = runtime_count + operation_count + download_count
     log(

@@ -9,13 +9,12 @@ from fastapi import HTTPException
 from .catalog_service import catalog_response
 from .database import connect
 from .db import get_settings, log, now
-from .download_task_service import canonical_download_status, queue_download_for_release
+from .download_task_service import load_userdata, queue_download_for_release
 from .download_worker_service import trigger_download_worker
 from .library import parse_entry_labels
 from .nfo_service import generate_jellyfin_nfo_for_entry
 from .parser import fingerprint
-from .runtime_service import ACTIVE_DOWNLOAD_STATUSES, DOWNLOAD_RUNTIME_PROCESSORS
-from .runtime_store import runtime_store
+from .runtime_service import ACTIVE_DOWNLOAD_STATUSES
 from .schemas import CollectResourcePayload, EntryPayload, MediaCollectPayload, MediaCreatePayload
 from .utils import normalize_json_list_text, parsed_episode_required, row_to_dict, subtitle_embedded_value, rows_to_dicts, enrich_catalog_entry
 
@@ -507,19 +506,23 @@ def empty_entry_response() -> dict[str, Any]:
         "languages": [],
     }
 
-def reset_orphaned_download_jobs_in_conn(conn, entry_id: int = 0, episode_number: int = 0) -> int:
-    conditions = [f"status IN ({','.join('?' for _ in ACTIVE_DOWNLOAD_STATUSES)})"]
+def reset_orphaned_download_tasks_in_conn(conn, entry_id: int = 0, episode_number: int = 0) -> int:
+    conditions = ["kind='episode'", f"status IN ({','.join('?' for _ in ACTIVE_DOWNLOAD_STATUSES)})"]
     params: list[Any] = list(ACTIVE_DOWNLOAD_STATUSES)
     if entry_id > 0:
-        conditions.append("entry_id=?")
-        params.append(entry_id)
+        if episode_number > 0:
+            conditions.append("user_key LIKE ?")
+            params.append(f"episode:{int(entry_id)}:{int(episode_number)}:%")
+        else:
+            conditions.append("user_key LIKE ?")
+            params.append(f"episode:{int(entry_id)}:%")
     if episode_number > 0:
-        conditions.append("episode_number=?")
-        params.append(episode_number)
+        conditions.append("userdata_json LIKE ?")
+        params.append(f'%"episode_number": {int(episode_number)}%')
     rows = conn.execute(
         f"""
-        SELECT id, entry_id, episode_number, status
-        FROM download_jobs
+        SELECT id, user_key, userdata_json, status
+        FROM download_tasks
         WHERE {' AND '.join(conditions)}
         """,
         tuple(params),
@@ -527,9 +530,10 @@ def reset_orphaned_download_jobs_in_conn(conn, entry_id: int = 0, episode_number
     ts = now()
     reset_count = 0
     for row in rows:
-        row_entry_id = int(row["entry_id"] or 0)
-        row_episode_number = int(row["episode_number"] or 0)
-        if runtime_store.has_active_episode_task(row_entry_id, row_episode_number, DOWNLOAD_RUNTIME_PROCESSORS):
+        userdata = load_userdata(str(row["userdata_json"] or ""))
+        row_entry_id = int(userdata.get("entry_id") or 0)
+        row_episode_number = int(userdata.get("episode_number") or 0)
+        if row_entry_id <= 0 or row_episode_number <= 0:
             continue
         local_asset = conn.execute(
             """
@@ -546,8 +550,8 @@ def reset_orphaned_download_jobs_in_conn(conn, entry_id: int = 0, episode_number
         if local_exists:
             conn.execute(
                 """
-                UPDATE download_jobs
-                SET status='completed', phase='completed', progress=100, progress_text='本地下载完成',
+                UPDATE download_tasks
+                SET status='completed', phase='completed', progress=100, progress_text='下载完成，已整理到本地',
                     retry_after='', last_error='', updated_at=?, last_seen_at=?
                 WHERE id=?
                 """,
@@ -562,66 +566,41 @@ def reset_orphaned_download_jobs_in_conn(conn, entry_id: int = 0, episode_number
                 (local_path, ts, row_entry_id, row_episode_number),
             )
         else:
-            status = canonical_download_status(str(row["status"] or "pending"))
-            artifact = conn.execute(
-                """
-                SELECT id
-                FROM download_artifacts
-                WHERE entry_id=? AND episode_number=? AND status='available'
-                ORDER BY updated_at DESC, id DESC
-                LIMIT 1
-                """,
-                (row_entry_id, row_episode_number),
-            ).fetchone()
-            if artifact:
-                next_status = "remote_completed"
-                next_text = "下载器产物已完成，等待下载到本地"
-            elif status in {"submitting", "running"}:
-                next_status = "pending"
-                next_text = "下载流程中断，等待重新提交下载器"
-            elif status in {"remote_completed", "local_copying"}:
-                next_status = "remote_completed"
-                next_text = "等待下载到本地"
-            elif status in {"remote_downloading", "submitted", "downloading"}:
-                next_status = "remote_downloading"
-                next_text = "等待云存储完成"
-            else:
-                next_status = "pending"
-                next_text = "等待下载"
-            resource_status = {
-                "pending": "available",
-                "remote_downloading": "downloading",
-                "remote_completed": "remote_completed",
-            }.get(next_status, "available")
             conn.execute(
                 """
-                UPDATE download_jobs
-                SET status=?, phase=?, retry_after='', last_error='', progress_text=?, updated_at=?, last_seen_at=?
+                UPDATE download_tasks
+                SET status=CASE WHEN status='submitting' THEN 'pending' ELSE status END,
+                    phase=CASE WHEN phase='submitting' THEN 'pending' ELSE phase END,
+                    retry_after='',
+                    last_error='',
+                    progress_text=CASE WHEN progress_text='' THEN '等待下载器完成' ELSE progress_text END,
+                    updated_at=?,
+                    last_seen_at=?
                 WHERE id=?
                 """,
-                (next_status, next_status, next_text, ts, ts, row["id"]),
+                (ts, ts, row["id"]),
             )
             conn.execute(
                 """
                 UPDATE episode_resources
-                SET status=?, updated_at=?
+                SET status='downloading', updated_at=?
                 WHERE entry_id=? AND episode_number=? AND selected=1 AND downloaded=0
                   AND status IN ('queued','downloading','remote_completed','local_copying','remote_downloading','submitting')
                 """,
-                (resource_status, ts, row_entry_id, row_episode_number),
+                (ts, row_entry_id, row_episode_number),
             )
         reset_count += 1
     if reset_count:
         trigger_download_worker(delay=0)
     return reset_count
 
-def reset_orphaned_download_jobs(entry_id: int = 0, episode_number: int = 0) -> int:
+def reset_orphaned_download_tasks(entry_id: int = 0, episode_number: int = 0) -> int:
     with connect() as conn:
-        return reset_orphaned_download_jobs_in_conn(conn, entry_id, episode_number)
+        return reset_orphaned_download_tasks_in_conn(conn, entry_id, episode_number)
 
 def build_entry_response(entry_id: int) -> dict[str, Any]:
     with connect() as conn:
-        reset_orphaned_download_jobs_in_conn(conn, entry_id=entry_id)
+        reset_orphaned_download_tasks_in_conn(conn, entry_id=entry_id)
         entry = conn.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
         if not entry:
             return empty_entry_response()
@@ -638,20 +617,19 @@ def build_entry_response(entry_id: int) -> dict[str, Any]:
                    la.id AS local_asset_id,
                    la.local_path AS local_asset_path
             FROM episodes ep
-            LEFT JOIN download_jobs dj ON dj.id=(
+            LEFT JOIN download_tasks dj ON dj.id=(
               SELECT id
-              FROM download_jobs
-              WHERE entry_id=ep.entry_id
-                AND episode_number=ep.episode_number
+              FROM download_tasks
+              WHERE kind='episode'
+                AND user_key LIKE ('episode:' || ep.entry_id || ':' || ep.episode_number || ':%')
               ORDER BY CASE status
-                WHEN 'local_copying' THEN 0
-                WHEN 'remote_completed' THEN 1
-                WHEN 'remote_downloading' THEN 2
-                WHEN 'submitting' THEN 3
-                WHEN 'pending' THEN 4
-                WHEN 'failed' THEN 5
-                WHEN 'cancelled' THEN 6
-                WHEN 'completed' THEN 7
+                WHEN 'downloading' THEN 0
+                WHEN 'submitting' THEN 1
+                WHEN 'pending' THEN 2
+                WHEN 'failed' THEN 3
+                WHEN 'paused' THEN 4
+                WHEN 'cancelled' THEN 5
+                WHEN 'completed' THEN 6
                 ELSE 8
               END, updated_at DESC, id DESC
               LIMIT 1
@@ -682,23 +660,19 @@ def build_entry_response(entry_id: int) -> dict[str, Any]:
               la.id AS local_asset_id,
               la.nfo_status AS local_nfo_status
             FROM episode_resources er
-            LEFT JOIN download_jobs dj ON dj.id=(
+            LEFT JOIN download_tasks dj ON dj.id=(
               SELECT id
-              FROM download_jobs
-              WHERE entry_id=er.entry_id
-                AND episode_number=er.episode_number
+              FROM download_tasks
+              WHERE kind='episode'
+                AND user_key LIKE ('episode:' || er.entry_id || ':' || er.episode_number || ':%')
               ORDER BY CASE status
-                WHEN 'local_copying' THEN 0
-                WHEN 'remote_completed' THEN 1
-                WHEN 'remote_downloading' THEN 2
-                WHEN 'submitting' THEN 3
-                WHEN 'pending' THEN 4
-                WHEN 'failed' THEN 5
-                WHEN 'paused' THEN 6
-                WHEN 'cancelled' THEN 7
-                WHEN 'completed' THEN 8
-                WHEN 'running' THEN 9
-                WHEN 'submitted' THEN 10
+                WHEN 'downloading' THEN 0
+                WHEN 'submitting' THEN 1
+                WHEN 'pending' THEN 2
+                WHEN 'failed' THEN 3
+                WHEN 'paused' THEN 4
+                WHEN 'cancelled' THEN 5
+                WHEN 'completed' THEN 6
                 ELSE 11
               END, updated_at DESC, id DESC
               LIMIT 1
@@ -893,11 +867,13 @@ def hide_entry(
         active_placeholders = ",".join("?" for _ in ACTIVE_DOWNLOAD_STATUSES)
         conn.execute(
             f"""
-            UPDATE download_jobs
+            UPDATE download_tasks
             SET status='cancelled', phase='cancelled', last_error='条目已删除', retry_after='', updated_at=?
-            WHERE entry_id=? AND status IN ({active_placeholders})
+            WHERE kind='episode'
+              AND user_key LIKE ?
+              AND status IN ({active_placeholders})
             """,
-            (ts, entry_id, *ACTIVE_DOWNLOAD_STATUSES),
+            (ts, f"episode:{entry_id}:%", *ACTIVE_DOWNLOAD_STATUSES),
         )
         has_local = conn.execute(
             "SELECT 1 FROM local_assets WHERE entry_id=? AND status='synced' LIMIT 1",
@@ -906,7 +882,15 @@ def hide_entry(
         if not has_local:
             conn.execute("DELETE FROM episode_subtitles WHERE entry_id=?", (entry_id,))
             conn.execute("DELETE FROM episode_resources WHERE entry_id=?", (entry_id,))
-            conn.execute("DELETE FROM download_jobs WHERE entry_id=?", (entry_id,))
+            task_rows = conn.execute(
+                "SELECT id FROM download_tasks WHERE kind='episode' AND user_key LIKE ?",
+                (f"episode:{entry_id}:%",),
+            ).fetchall()
+            for task_row in task_rows:
+                task_id = int(task_row["id"] or 0)
+                conn.execute("DELETE FROM download_task_files WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM download_task_events WHERE task_id=?", (task_id,))
+            conn.execute("DELETE FROM download_tasks WHERE kind='episode' AND user_key LIKE ?", (f"episode:{entry_id}:%",))
             conn.execute("DELETE FROM download_artifacts WHERE entry_id=?", (entry_id,))
             conn.execute("DELETE FROM releases WHERE entry_id=?", (entry_id,))
             conn.execute("DELETE FROM episodes WHERE entry_id=?", (entry_id,))

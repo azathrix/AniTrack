@@ -57,10 +57,19 @@ def _file_path(task: dict[str, Any]) -> str:
     return ""
 
 
+def _int_value(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _task_item(task: dict[str, Any]) -> dict[str, Any]:
     gid = str(task.get("gid") or "")
     status = str(task.get("status") or "")
     path = _file_path(task)
+    completed = _int_value(task.get("completedLength"))
+    total = _int_value(task.get("totalLength"))
     phase = {
         "complete": "PHASE_TYPE_COMPLETE",
         "error": "PHASE_TYPE_ERROR",
@@ -73,6 +82,7 @@ def _task_item(task: dict[str, Any]) -> dict[str, Any]:
         "reference_resource": {"id": path},
         "name": Path(path).name if path else gid,
         "remote_path": path,
+        "progress": completed / total if total > 0 else 0,
         "message": task.get("errorMessage") or status,
         "raw": task,
     }
@@ -88,7 +98,7 @@ async def submit(settings: dict[str, str], source: str, target_dir: str, name: s
 
 
 async def list_tasks(settings: dict[str, str]) -> list[dict[str, Any]]:
-    keys = ["gid", "status", "files", "errorMessage"]
+    keys = ["gid", "status", "files", "errorMessage", "completedLength", "totalLength", "downloadSpeed"]
     active = await _rpc(settings, "aria2.tellActive", [keys]) or []
     waiting = await _rpc(settings, "aria2.tellWaiting", [0, 100, keys]) or []
     stopped = await _rpc(settings, "aria2.tellStopped", [0, 100, keys]) or []

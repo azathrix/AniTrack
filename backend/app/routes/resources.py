@@ -9,11 +9,11 @@ from fastapi import APIRouter, HTTPException
 
 from ..database import connect
 from ..db import log, now, upsert_calendar_entry
-from ..download_task_service import queue_download_for_episode, queue_download_for_release
+from ..download_task_service import load_userdata, queue_download_for_episode, queue_download_for_release
 from ..download_worker_service import cancel_all_download_workers, cancel_download_job_worker, trigger_download_worker
 from ..config import MEDIA_ROOT
 from ..maintenance import match_entry_local_files, organize_episode_file, organize_local_files, refresh_local_status
-from ..media_service import build_entry_response, reset_orphaned_download_jobs_in_conn
+from ..media_service import build_entry_response, reset_orphaned_download_tasks_in_conn
 from ..runtime_service import ACTIVE_DOWNLOAD_STATUSES
 from ..pipeline_orchestrator import cancel_active_processor_tasks, start_pipeline
 from ..runtime_service import DOWNLOAD_RUNTIME_PROCESSORS, trigger_queue
@@ -666,12 +666,13 @@ async def api_delete_episode_resource(resource_id: int) -> dict[str, Any]:
         active_placeholders = ",".join("?" for _ in ACTIVE_DOWNLOAD_STATUSES)
         active = conn.execute(
             f"""
-            SELECT 1 FROM download_jobs
-            WHERE entry_id=? AND episode_number=?
+            SELECT 1 FROM download_tasks
+            WHERE kind='episode'
+              AND user_key LIKE ?
               AND status IN ({active_placeholders})
             LIMIT 1
             """,
-            (entry_id, episode_number, *ACTIVE_DOWNLOAD_STATUSES),
+            (f"episode:{entry_id}:{episode_number}:%", *ACTIVE_DOWNLOAD_STATUSES),
         ).fetchone()
         if active:
             raise HTTPException(status_code=400, detail="该集仍有下载任务，请先取消任务")
@@ -682,11 +683,10 @@ async def api_delete_episode_resource(resource_id: int) -> dict[str, Any]:
             downstream = conn.execute(
                 """
                 SELECT 1
-                WHERE EXISTS (SELECT 1 FROM download_jobs WHERE release_id=?)
-                   OR EXISTS (SELECT 1 FROM download_artifacts WHERE release_id=?)
+                WHERE EXISTS (SELECT 1 FROM download_artifacts WHERE release_id=?)
                    OR EXISTS (SELECT 1 FROM local_assets WHERE release_id=?)
                 """,
-                (release_id, release_id, release_id),
+                (release_id, release_id),
             ).fetchone()
             if not downstream:
                 conn.execute("DELETE FROM releases WHERE id=?", (release_id,))
@@ -716,12 +716,13 @@ async def api_delete_episode(episode_id: int) -> dict[str, Any]:
         active_placeholders = ",".join("?" for _ in ACTIVE_DOWNLOAD_STATUSES)
         active = conn.execute(
             f"""
-            SELECT 1 FROM download_jobs
-            WHERE entry_id=? AND episode_number=?
+            SELECT 1 FROM download_tasks
+            WHERE kind='episode'
+              AND user_key LIKE ?
               AND status IN ({active_placeholders})
             LIMIT 1
             """,
-            (entry_id, episode_number, *ACTIVE_DOWNLOAD_STATUSES),
+            (f"episode:{entry_id}:{episode_number}:%", *ACTIVE_DOWNLOAD_STATUSES),
         ).fetchone()
         if active:
             raise HTTPException(status_code=400, detail="该集仍有下载任务，请先取消任务")
@@ -739,7 +740,7 @@ async def api_refresh_episode_resource_state(episode_id: int) -> dict[str, Any]:
         episode = conn.execute("SELECT * FROM episodes WHERE id=?", (episode_id,)).fetchone()
         if not episode:
             raise HTTPException(status_code=404, detail="集数不存在")
-        reset_orphaned_download_jobs_in_conn(conn, int(episode["entry_id"]), int(episode["episode_number"]))
+        reset_orphaned_download_tasks_in_conn(conn, int(episode["entry_id"]), int(episode["episode_number"]))
     return refresh_local_status(episode_id=episode_id)
 
 
@@ -754,7 +755,7 @@ async def api_download_episode_resource(episode_id: int) -> dict[str, Any]:
         episode = conn.execute("SELECT * FROM episodes WHERE id=?", (episode_id,)).fetchone()
         if not episode:
             raise HTTPException(status_code=404, detail="集数不存在")
-        reset_orphaned_download_jobs_in_conn(conn, int(episode["entry_id"]), int(episode["episode_number"]))
+        reset_orphaned_download_tasks_in_conn(conn, int(episode["entry_id"]), int(episode["episode_number"]))
         if not str(episode["resource_ref"] or "").strip() and int(episode["release_id"] or 0) <= 0:
             raise HTTPException(status_code=400, detail="该集没有可下载资源")
         episode_data = row_to_dict(episode)
@@ -782,7 +783,7 @@ async def api_download_entry_resources(entry_id: int) -> dict[str, Any]:
         entry = conn.execute("SELECT id FROM entries WHERE id=?", (entry_id,)).fetchone()
         if not entry:
             raise HTTPException(status_code=404, detail="媒体条目不存在")
-        reset_orphaned_download_jobs_in_conn(conn, entry_id)
+        reset_orphaned_download_tasks_in_conn(conn, entry_id)
         active_placeholders = ",".join("?" for _ in ACTIVE_DOWNLOAD_STATUSES)
         candidates = conn.execute(
             f"""
@@ -795,8 +796,9 @@ async def api_download_entry_resources(entry_id: int) -> dict[str, Any]:
               AND (ep.release_id > 0 OR ep.resource_ref != '')
               AND la.id IS NULL
               AND NOT EXISTS (
-                SELECT 1 FROM download_jobs dj
-                WHERE dj.entry_id=ep.entry_id AND dj.episode_number=ep.episode_number
+                SELECT 1 FROM download_tasks dj
+                WHERE dj.kind='episode'
+                  AND dj.user_key LIKE ('episode:' || ep.entry_id || ':' || ep.episode_number || ':%')
                   AND dj.status IN ({active_placeholders})
               )
             ORDER BY ep.episode_number ASC, ep.id ASC
@@ -863,16 +865,15 @@ async def api_cancel_all_downloads() -> dict[str, Any]:
     with connect() as conn:
         target_rows = conn.execute(
             f"""
-            SELECT target_local_path
-            FROM download_jobs
+            SELECT id, userdata_json
+            FROM download_tasks
             WHERE status IN ({active_placeholders}, 'failed', 'paused')
-              AND target_local_path!=''
             """,
             (*ACTIVE_DOWNLOAD_STATUSES,),
         ).fetchall()
         cursor = conn.execute(
             f"""
-            UPDATE download_jobs
+            UPDATE download_tasks
             SET status='cancelled', phase='cancelled', last_error='用户取消全部下载', retry_after='', updated_at=?
             WHERE status IN ({active_placeholders}, 'failed', 'paused')
             """,
@@ -889,7 +890,8 @@ async def api_cancel_all_downloads() -> dict[str, Any]:
             (ts,),
         )
     for target_row in target_rows:
-        target_local_path = str(target_row["target_local_path"] or "")
+        userdata = load_userdata(str(target_row["userdata_json"] or ""))
+        target_local_path = str(userdata.get("target_local_path") or "")
         if not target_local_path:
             continue
         partial_path = Path(target_local_path).with_name(f"{Path(target_local_path).name}.anitrack.part")
@@ -908,7 +910,7 @@ async def api_cancel_all_downloads() -> dict[str, Any]:
         "runtime_cancelled": cancelled_runtime,
         "active_cancelled": cancelled_active,
         "worker_cancelled": cancelled_workers,
-        "download_jobs": changed_jobs,
+        "download_tasks": changed_jobs,
         "message": f"已取消全部下载任务: {changed_jobs} 条记录",
     }
 
@@ -935,19 +937,23 @@ async def _set_episode_download_state_by_entry_episode(
     with connect() as conn:
         active_rows = conn.execute(
             f"""
-            SELECT id, target_local_path
-            FROM download_jobs
-            WHERE entry_id=? AND episode_number=? AND status IN ({active_placeholders}, 'failed', 'paused')
+            SELECT id, userdata_json
+            FROM download_tasks
+            WHERE kind='episode'
+              AND user_key LIKE ?
+              AND status IN ({active_placeholders}, 'failed', 'paused')
             """,
-            (entry_id, episode_number, *ACTIVE_DOWNLOAD_STATUSES),
+            (f"episode:{entry_id}:{episode_number}:%", *ACTIVE_DOWNLOAD_STATUSES),
         ).fetchall()
         conn.execute(
             f"""
-            UPDATE download_jobs
+            UPDATE download_tasks
             SET status=?, phase=?, retry_after='', last_error=?, updated_at=?
-            WHERE entry_id=? AND episode_number=? AND status IN ({active_placeholders}, 'failed', 'paused')
+            WHERE kind='episode'
+              AND user_key LIKE ?
+              AND status IN ({active_placeholders}, 'failed', 'paused')
             """,
-            (status, status, error, ts, entry_id, episode_number, *ACTIVE_DOWNLOAD_STATUSES),
+            (status, status, error, ts, f"episode:{entry_id}:{episode_number}:%", *ACTIVE_DOWNLOAD_STATUSES),
         )
         conn.execute(
             """
@@ -972,7 +978,8 @@ async def _set_episode_download_state_by_entry_episode(
         if cancel_download_job_worker(int(row["id"] or 0)):
             worker_cancelled += 1
         if status == "cancelled":
-            target_local_path = str(row["target_local_path"] or "")
+            userdata = load_userdata(str(row["userdata_json"] or ""))
+            target_local_path = str(userdata.get("target_local_path") or "")
             if target_local_path:
                 partial_path = Path(target_local_path).with_name(f"{Path(target_local_path).name}.anitrack.part")
                 try:

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path, PurePosixPath
 from typing import Any
-import hashlib
 
 from .database import connect
 from .db import get_settings, now
-from .downloader_service import provider_key, settings_for_attempt
+from .downloader_service import backend_key, provider_key, settings_for_attempt
 from .library import render_episode_file_name, target_dir
 from .runtime_service import ACTIVE_DOWNLOAD_STATUSES
 from .sync_service import local_episode_path
@@ -15,9 +16,11 @@ from .utils import row_to_dict
 
 FINAL_DOWNLOAD_STATUSES = {"completed", "failed", "cancelled"}
 DOWNLOAD_STATUS_MAP = {
-    "running": "submitting",
-    "submitted": "remote_downloading",
-    "downloading": "remote_downloading",
+    "running": "downloading",
+    "submitted": "downloading",
+    "remote_downloading": "downloading",
+    "remote_completed": "completed",
+    "local_copying": "completed",
 }
 
 
@@ -28,32 +31,20 @@ def canonical_download_status(value: str) -> str:
 
 def download_phase(value: str) -> str:
     status = canonical_download_status(value)
-    if status in {
-        "pending",
-        "submitting",
-        "remote_downloading",
-        "remote_completed",
-        "local_copying",
-        "completed",
-        "failed",
-        "cancelled",
-    }:
+    if status in {"pending", "submitting", "downloading", "completed", "failed", "cancelled", "paused"}:
         return status
     return "pending"
 
 
 def download_status_text(value: str, provider: str = "") -> str:
-    provider_key_text = str(provider or "").lower()
-    remote_wait_text = "等待云存储" if "rclone" in provider_key_text or "pikpak" in provider_key_text else "等待下载器完成"
     return {
         "pending": "排队中",
         "submitting": "提交下载器",
-        "remote_downloading": remote_wait_text,
-        "remote_completed": "下载器已完成",
-        "local_copying": "下载中",
-        "completed": "可观看",
+        "downloading": "下载中",
+        "completed": "下载完成",
         "failed": "失败",
         "cancelled": "已取消",
+        "paused": "已暂停",
     }.get(download_phase(value), value or "排队中")
 
 
@@ -83,16 +74,51 @@ def provider_index_from_key(value: str) -> int:
         return 0
 
 
+def load_userdata(value: str | None) -> dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        data = json.loads(value)
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _source_type(source_ref: str) -> str:
+    text = str(source_ref or "").strip().lower()
+    if text.startswith("magnet:"):
+        return "magnet"
+    if text.endswith(".torrent") or "download" in text:
+        return "torrent"
+    if "://" not in text:
+        try:
+            if Path(text).exists():
+                return "local"
+        except OSError:
+            pass
+    if Path(str(source_ref or "")).drive:
+        return "local"
+    return "url"
+
+
+def _stable_key(prefix: str, *parts: Any) -> str:
+    joined = ":".join(str(part) for part in parts)
+    digest = hashlib.sha1(joined.encode("utf-8", errors="ignore")).hexdigest()[:24]
+    return f"{prefix}:{digest}"
+
+
 def active_download_exists(conn, entry_id: int, episode_number: int) -> bool:
     placeholders = ",".join("?" for _ in ACTIVE_DOWNLOAD_STATUSES)
     row = conn.execute(
         f"""
         SELECT 1
-        FROM download_jobs
-        WHERE entry_id=? AND episode_number=? AND status IN ({placeholders})
+        FROM download_tasks
+        WHERE kind='episode'
+          AND user_key LIKE ?
+          AND status IN ({placeholders})
         LIMIT 1
         """,
-        (entry_id, episode_number, *ACTIVE_DOWNLOAD_STATUSES),
+        (f"episode:{int(entry_id)}:{int(episode_number)}:%", *ACTIVE_DOWNLOAD_STATUSES),
     ).fetchone()
     return bool(row)
 
@@ -185,6 +211,92 @@ def ensure_release_for_episode(conn, episode) -> int:
     return release_id
 
 
+def create_download_task(
+    *,
+    kind: str,
+    source_ref: str,
+    target_dir: str,
+    title: str = "",
+    target_name: str = "",
+    group_id: str = "",
+    user_key: str = "",
+    callback_topic: str = "",
+    userdata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    settings = settings_for_attempt(get_settings(), 0)
+    provider = provider_key(settings)
+    backend = backend_key(settings)
+    key = user_key or _stable_key(kind or "generic", provider, source_ref, target_dir, target_name, group_id)
+    ts = now()
+    payload = dict(userdata or {})
+    payload.setdefault("kind", kind or "generic")
+    payload.setdefault("provider", provider)
+    with connect() as conn:
+        existing = conn.execute("SELECT * FROM download_tasks WHERE user_key=?", (key,)).fetchone()
+        if existing and canonical_download_status(str(existing["status"] or "")) in ACTIVE_DOWNLOAD_STATUSES:
+            return {"queued": False, "task": row_to_dict(existing), "reason": "已有活跃下载任务"}
+        conn.execute(
+            """
+            INSERT INTO download_tasks
+              (user_key, group_id, kind, title, source_ref, source_type, provider, provider_index, provider_key,
+               backend, status, phase, attempts, target_dir, target_name, remote_path, callback_topic,
+               userdata_json, retry_after, last_error, progress, progress_text, created_at, updated_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending', 0, ?, ?, '', ?, ?, '', '', 0, '排队中', ?, ?, ?)
+            ON CONFLICT(user_key) DO UPDATE SET
+              group_id=excluded.group_id,
+              kind=excluded.kind,
+              title=excluded.title,
+              source_ref=excluded.source_ref,
+              source_type=excluded.source_type,
+              provider=excluded.provider,
+              provider_index=excluded.provider_index,
+              provider_key=excluded.provider_key,
+              backend=excluded.backend,
+              status='pending',
+              phase='pending',
+              attempts=0,
+              submission_id='',
+              provider_file_id='',
+              target_dir=excluded.target_dir,
+              target_name=excluded.target_name,
+              remote_path='',
+              callback_topic=excluded.callback_topic,
+              userdata_json=excluded.userdata_json,
+              retry_after='',
+              last_error='',
+              progress=0,
+              progress_text='排队中',
+              total_size=0,
+              downloaded_size=0,
+              speed_bytes=0,
+              eta_seconds=0,
+              updated_at=excluded.updated_at,
+              last_seen_at=excluded.last_seen_at
+            """,
+            (
+                key,
+                group_id,
+                kind or "generic",
+                title or target_name or source_ref,
+                source_ref,
+                _source_type(source_ref),
+                provider,
+                provider_index_from_key(provider),
+                provider,
+                backend,
+                target_dir,
+                target_name,
+                callback_topic,
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                ts,
+                ts,
+                ts,
+            ),
+        )
+        task = conn.execute("SELECT * FROM download_tasks WHERE user_key=?", (key,)).fetchone()
+    return {"queued": True, "task": row_to_dict(task), "reason": "已创建下载任务"}
+
+
 def queue_download_for_episode(episode_id: int, *, reset_cancelled: bool = False) -> dict[str, Any]:
     if episode_id <= 0:
         return {"queued": False, "reason": "缺少 episode_id"}
@@ -236,6 +348,8 @@ def queue_download_for_release(release_id: int, *, reset_cancelled: bool = False
             (entry_id, episode_number),
         ).fetchone()
         source_ref = str((resource and resource["source_ref"]) or release["magnet"] or release["torrent_url"] or "")
+        if not source_ref:
+            return {"queued": False, "reason": "缺少下载链接"}
         remote_target = target_dir(dict(release), settings)
         remote_name = render_episode_file_name(
             dict(release),
@@ -245,130 +359,108 @@ def queue_download_for_release(release_id: int, *, reset_cancelled: bool = False
             str(release["title"] or ""),
             source_ref,
         )
-        remote_path = str(PurePosixPath(remote_target) / remote_name)
         target_local_path = local_episode_path({"artifact_name": remote_name, "episode_number": episode_number}, dict(release), settings)
         provider = provider_key(settings)
-        ts = now()
-        existing = conn.execute(
-            """
-            SELECT id, status
-            FROM download_jobs
-            WHERE entry_id=? AND episode_number=?
-            ORDER BY updated_at DESC, id DESC
-            LIMIT 1
-            """,
-            (entry_id, episode_number),
-        ).fetchone()
+        user_key = f"episode:{entry_id}:{episode_number}:{provider}"
+        existing = conn.execute("SELECT * FROM download_tasks WHERE user_key=?", (user_key,)).fetchone()
         if existing and canonical_download_status(str(existing["status"] or "")) == "cancelled" and not reset_cancelled:
             return {"queued": False, "reason": "该集下载已取消，需手动重试"}
+        episode_id = int(episode["id"] or 0) if episode else 0
+        episode_resource_id = int(resource["id"] or 0) if resource else 0
+    queued = create_download_task(
+        kind="episode",
+        source_ref=source_ref,
+        target_dir=remote_target,
+        target_name=remote_name,
+        title=f"{release['display_title'] or release['title_cn'] or release['title_raw'] or release['title']} 第{episode_number}集",
+        user_key=user_key,
+        callback_topic="episode.download",
+        userdata={
+            "kind": "episode",
+            "release_id": release_id,
+            "entry_id": entry_id,
+            "episode_id": episode_id,
+            "episode_resource_id": episode_resource_id,
+            "episode_number": episode_number,
+            "target_local_path": target_local_path,
+            "media_type": str(release["media_type"] or "anime"),
+        },
+    )
+    task = queued.get("task") or {}
+    task_id = int(task.get("id") or 0)
+    if task_id > 0:
+        ts = now()
+        with connect() as conn:
+            conn.execute(
+                """
+                UPDATE episodes
+                SET last_download_job_id=?, updated_at=?
+                WHERE entry_id=? AND episode_number=?
+                """,
+                (task_id, ts, entry_id, episode_number),
+            )
+            conn.execute(
+                """
+                UPDATE episode_resources
+                SET status='queued', updated_at=?
+                WHERE entry_id=? AND episode_number=? AND selected=1
+                """,
+                (ts, entry_id, episode_number),
+            )
+    return queued
+
+
+def record_download_event(task_id: int, event_type: str, payload: dict[str, Any] | None = None) -> None:
+    with connect() as conn:
+        task = conn.execute("SELECT group_id FROM download_tasks WHERE id=?", (task_id,)).fetchone()
         conn.execute(
             """
-            INSERT INTO download_jobs
-              (series_id, entry_id, episode_resource_id, episode_id, episode_number, release_id,
-               provider, provider_index, provider_key, download_task_id, status, phase, attempts,
-               source_ref, target_dir, remote_path, target_local_path, normalized_name,
-               progress, progress_text, created_at, updated_at, last_seen_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', 'pending', 0,
-                    ?, ?, ?, ?, ?, 0, '排队中', ?, ?, ?)
-            ON CONFLICT(entry_id, episode_number, provider) DO UPDATE SET
-              release_id=excluded.release_id,
-              series_id=excluded.series_id,
-              episode_resource_id=excluded.episode_resource_id,
-              episode_id=excluded.episode_id,
-              provider_index=excluded.provider_index,
-              provider_key=excluded.provider_key,
-              status='pending',
-              phase='pending',
-              retry_after='',
-              last_error='',
-              source_ref=excluded.source_ref,
-              target_dir=excluded.target_dir,
-              remote_path=excluded.remote_path,
-              target_local_path=excluded.target_local_path,
-              normalized_name=excluded.normalized_name,
-              progress=0,
-              progress_text='排队中',
-              updated_at=excluded.updated_at,
-              last_seen_at=excluded.last_seen_at
+            INSERT INTO download_task_events (task_id, group_id, event_type, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
             (
-                int(release["series_id"] or 0),
-                entry_id,
-                int(resource["id"] or 0) if resource else 0,
-                int(episode["id"] or 0) if episode else 0,
-                episode_number,
-                release_id,
-                provider,
-                provider_index_from_key(provider),
-                provider,
-                source_ref,
-                remote_target,
-                remote_path,
-                target_local_path,
-                remote_name,
-                ts,
-                ts,
-                ts,
+                int(task_id or 0),
+                str(task["group_id"] or "") if task else "",
+                event_type,
+                json.dumps(payload or {}, ensure_ascii=False, sort_keys=True),
+                now(),
             ),
         )
-        task = conn.execute(
-            """
-            SELECT *
-            FROM download_jobs
-            WHERE entry_id=? AND episode_number=? AND provider=?
-            """,
-            (entry_id, episode_number, provider),
-        ).fetchone()
-        conn.execute(
-            """
-            UPDATE episode_resources
-            SET status='queued', updated_at=?
-            WHERE entry_id=? AND episode_number=? AND selected=1
-            """,
-            (ts, entry_id, episode_number),
-        )
-    return {"queued": True, "task": row_to_dict(task), "reason": "已创建下载任务"}
+
+
+def _task_display_title(item: dict[str, Any], userdata: dict[str, Any]) -> str:
+    title = str(item.get("title") or "").strip()
+    if title:
+        return title
+    if item.get("kind") == "episode":
+        entry_id = int(userdata.get("entry_id") or 0)
+        episode_number = int(userdata.get("episode_number") or 0)
+        with connect() as conn:
+            entry = conn.execute(
+                "SELECT display_title, title_cn, title_raw FROM entries WHERE id=?",
+                (entry_id,),
+            ).fetchone()
+        name = str(entry["display_title"] or entry["title_cn"] or entry["title_raw"] or "未命名条目") if entry else "未命名条目"
+        return f"{name} 第{episode_number or '-'}集"
+    return str(item.get("target_name") or item.get("source_ref") or "下载任务")
 
 
 def list_download_tasks(limit: int = 200) -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute(
             """
-            SELECT dj.*,
-                   e.display_title,
-                   e.title_cn,
-                   e.title_raw,
-                   e.media_type AS entry_media_type,
-                   COALESCE(ep.source_title, er.title, '') AS resource_title,
-                   COALESCE(ep.resource_ref, er.source_ref, '') AS resource_ref,
-                   ep.watchable AS episode_watchable,
-                   la.id AS local_asset_id,
-                   la.local_path AS local_asset_path
-            FROM download_jobs dj
-            LEFT JOIN entries e ON e.id=dj.entry_id
-            LEFT JOIN episodes ep ON ep.id=dj.episode_id
-            LEFT JOIN episode_resources er ON er.id=dj.episode_resource_id
-            LEFT JOIN local_assets la
-              ON la.id=(
-                SELECT id
-                FROM local_assets
-                WHERE entry_id=dj.entry_id
-                  AND episode_number=dj.episode_number
-                  AND status='synced'
-                ORDER BY updated_at DESC, id DESC
-                LIMIT 1
-              )
-            ORDER BY CASE dj.status
-              WHEN 'local_copying' THEN 0
-              WHEN 'remote_completed' THEN 1
-              WHEN 'remote_downloading' THEN 2
-              WHEN 'submitting' THEN 3
-              WHEN 'pending' THEN 4
-              WHEN 'failed' THEN 5
-              WHEN 'cancelled' THEN 6
-              WHEN 'completed' THEN 7
-              ELSE 8
-            END, dj.created_at ASC, dj.id ASC
+            SELECT *
+            FROM download_tasks
+            ORDER BY CASE status
+              WHEN 'submitting' THEN 0
+              WHEN 'downloading' THEN 1
+              WHEN 'pending' THEN 2
+              WHEN 'failed' THEN 3
+              WHEN 'paused' THEN 4
+              WHEN 'cancelled' THEN 5
+              WHEN 'completed' THEN 6
+              ELSE 7
+            END, updated_at DESC, id DESC
             LIMIT ?
             """,
             (max(1, min(500, int(limit or 200))),),
@@ -376,53 +468,37 @@ def list_download_tasks(limit: int = 200) -> list[dict[str, Any]]:
     tasks: list[dict[str, Any]] = []
     for row in rows:
         item = row_to_dict(row)
+        userdata = load_userdata(str(item.get("userdata_json") or ""))
         status = canonical_download_status(str(item.get("status") or ""))
         item["status"] = status
         item["phase"] = download_phase(str(item.get("phase") or status))
         item["status_text"] = download_status_text(status, str(item.get("provider_key") or item.get("provider") or ""))
-        stored_progress = max(0, min(100, int(item.get("progress") or 0)))
-        stored_progress_text = str(item.get("progress_text") or "")
-        target_path = str(item.get("target_local_path") or item.get("local_asset_path") or "")
-        current_size = 0
-        if target_path:
-            try:
-                path = Path(target_path)
-                partial_path = path.with_name(f"{path.name}.anitrack.part")
-                size_path = partial_path if status == "local_copying" and partial_path.exists() else path
-                if size_path.exists() and size_path.is_file():
-                    current_size = size_path.stat().st_size
-            except OSError:
-                current_size = 0
         total_size = int(item.get("total_size") or 0)
-        downloaded_size = max(int(item.get("downloaded_size") or 0), current_size)
-        item["downloaded_size"] = downloaded_size
+        downloaded_size = int(item.get("downloaded_size") or 0)
         item["downloaded_size_text"] = human_size(downloaded_size)
         item["total_size_text"] = human_size(total_size)
-        if status in ACTIVE_DOWNLOAD_STATUSES:
-            if status == "local_copying" and total_size > 0 and downloaded_size > 0:
-                item["progress"] = min(99, max(1, int(downloaded_size * 100 / total_size)))
-                item["progress_text"] = f"{item['downloaded_size_text']} / {item['total_size_text']}"
-            elif status == "local_copying" and downloaded_size > 0:
-                item["progress"] = 0
-                item["progress_text"] = f"已写入 {item['downloaded_size_text']}"
-            elif status == "local_copying":
-                item["progress"] = min(99, stored_progress)
-                item["progress_text"] = stored_progress_text or "正在复制到本地"
-            else:
-                item["progress"] = 0
-                item["progress_text"] = "-"
         if status == "completed":
             item["progress"] = 100
-            item["progress_text"] = "可观看"
+            item["progress_text"] = str(item.get("progress_text") or "下载完成")
         elif status == "failed":
             item["progress"] = 0
             item["progress_text"] = item.get("last_error") or "失败"
         elif status == "cancelled":
             item["progress"] = 0
             item["progress_text"] = "已取消"
-        item["display_title"] = item.get("display_title") or item.get("title_cn") or item.get("title_raw") or "未命名条目"
-        item["resource_title"] = item.get("resource_title") or item.get("normalized_name") or item.get("source_ref") or "-"
+        elif status == "downloading" and total_size > 0:
+            item["progress"] = min(99, max(1, int(downloaded_size * 100 / total_size)))
+            item["progress_text"] = f"{item['downloaded_size_text']} / {item['total_size_text']}"
+        elif status in ACTIVE_DOWNLOAD_STATUSES:
+            item["progress"] = int(item.get("progress") or 0)
+            item["progress_text"] = str(item.get("progress_text") or "-")
+        item["display_title"] = _task_display_title(item, userdata)
+        item["resource_title"] = item.get("target_name") or item.get("source_ref") or "-"
+        item["entry_id"] = int(userdata.get("entry_id") or 0)
+        item["episode_number"] = userdata.get("episode_number") or ""
+        item["target_local_path"] = userdata.get("target_local_path") or ""
         item["active"] = status in ACTIVE_DOWNLOAD_STATUSES
+        item["userdata"] = userdata
         tasks.append(item)
     return tasks
 

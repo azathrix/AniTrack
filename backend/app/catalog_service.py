@@ -163,7 +163,7 @@ def _catalog_select_sql(where_sql: str) -> str:
           GROUP_CONCAT(DISTINCT r.subtitle_group) AS subtitle_groups,
           GROUP_CONCAT(DISTINCT r.resolution) AS resolutions,
           GROUP_CONCAT(DISTINCT r.language) AS languages,
-          COUNT(DISTINCT CASE WHEN dj.status IN ('submitted','running','completed','remote_downloading','local_copying') THEN dj.id END) AS downloaded_count,
+          COUNT(DISTINCT CASE WHEN dj.status IN ('downloading','completed') THEN dj.id END) AS downloaded_count,
           COUNT(DISTINCT da.id) AS download_artifact_count,
           COUNT(DISTINCT CASE WHEN COALESCE(ep.watchable, 0)=1 THEN ep.id END) AS local_asset_count,
           MAX(CASE WHEN ce.event_date >= ? THEN 1 ELSE 0 END) AS recent_update
@@ -172,7 +172,9 @@ def _catalog_select_sql(where_sql: str) -> str:
         JOIN works w ON w.id=e.work_id
         LEFT JOIN episodes ep ON ep.entry_id=e.id
         LEFT JOIN releases r ON r.entry_id=e.id
-        LEFT JOIN download_jobs dj ON dj.entry_id=e.id AND dj.episode_number=ep.episode_number
+        LEFT JOIN download_tasks dj
+          ON dj.kind='episode'
+         AND dj.user_key LIKE ('episode:' || e.id || ':' || ep.episode_number || ':%')
         LEFT JOIN download_artifacts da ON da.entry_id=e.id AND da.episode_number=ep.episode_number
         LEFT JOIN local_assets la ON la.entry_id=e.id AND la.episode_number=ep.episode_number AND la.status='synced'
         LEFT JOIN calendar_entries ce ON ce.entry_id=e.id

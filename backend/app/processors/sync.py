@@ -85,18 +85,15 @@ async def sync_download_artifact_to_local(
     target = normalize_local_target_path(target, str(row["artifact_name"] or ""))
     target_file = Path(target)
     partial_file = _partial_copy_path(target_file)
-    with connect() as conn:
-        size_row = conn.execute(
-            """
-            SELECT total_size
-            FROM download_jobs
-            WHERE entry_id=? AND episode_number=? AND provider=?
-            ORDER BY updated_at DESC, id DESC
-            LIMIT 1
-            """,
-            (int(row["entry_id"] or 0), int(row["episode_number"] or 0), str(row["provider"] or "")),
-        ).fetchone()
-    total_size = int(size_row["total_size"] or 0) if size_row else 0
+    total_size = int(payload.get("total_size") or 0)
+    download_task_id = int(payload.get("download_task_id") or 0)
+    if total_size <= 0 and download_task_id > 0:
+        with connect() as conn:
+            size_row = conn.execute(
+                "SELECT total_size FROM download_tasks WHERE id=?",
+                (download_task_id,),
+            ).fetchone()
+        total_size = int(size_row["total_size"] or 0) if size_row else 0
 
     try:
         final_size = target_file.stat().st_size if target_file.exists() else 0
@@ -132,32 +129,6 @@ async def sync_download_artifact_to_local(
                     message = "正在复制到本地"
                 ts = now()
                 with connect() as progress_conn:
-                    progress_conn.execute(
-                        """
-                        UPDATE download_jobs
-                        SET status='local_copying',
-                            phase='local_copying',
-                            progress=?,
-                            progress_text=?,
-                            total_size=CASE WHEN ? > 0 THEN ? ELSE total_size END,
-                            downloaded_size=?,
-                            updated_at=?,
-                            last_seen_at=?
-                        WHERE entry_id=? AND episode_number=? AND provider=?
-                        """,
-                        (
-                            value,
-                            message[:500],
-                            total_size,
-                            total_size,
-                            downloaded_size,
-                            ts,
-                            ts,
-                            int(row["entry_id"] or 0),
-                            int(row["episode_number"] or 0),
-                            str(row["provider"] or ""),
-                        ),
-                    )
                     progress_conn.execute(
                         """
                         UPDATE episode_resources
@@ -271,26 +242,8 @@ async def sync_download_artifact_to_local(
             True,
         )
         conn.execute(
-            """
-            UPDATE download_jobs
-            SET status='completed',
-                phase='completed',
-                progress=100,
-                progress_text='本地下载完成',
-                target_local_path=?,
-                downloaded_size=CASE WHEN total_size > 0 THEN total_size ELSE downloaded_size END,
-                updated_at=?,
-                last_seen_at=?
-            WHERE entry_id=? AND episode_number=? AND provider=?
-            """,
-            (
-                target,
-                ts,
-                ts,
-                int(row["entry_id"] or 0),
-                int(row["episode_number"] or 0),
-                str(row["provider"] or ""),
-            ),
+            "UPDATE download_tasks SET progress_text='下载完成，已整理到本地', updated_at=? WHERE id=?",
+            (ts, download_task_id),
         )
     local_asset_id = int(local_asset["id"] or 0) if local_asset else 0
     generate_jellyfin_nfo_for_entry(int(row["entry_id"] or 0), base_settings)

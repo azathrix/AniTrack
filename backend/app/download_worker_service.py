@@ -1,21 +1,31 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from .database import connect
 from .db import get_settings, log, now
-from .download_task_service import FINAL_DOWNLOAD_STATUSES, canonical_download_status
-from .pipeline_models import ProcessorContext, ProcessorResult
-from .processors.download import process_download
-from .runtime_service import ACTIVE_DOWNLOAD_STATUSES
-from .sync_service import task_retry_after
+from .download_task_service import (
+    FINAL_DOWNLOAD_STATUSES,
+    canonical_download_status,
+    record_download_event,
+)
+from .downloader_service import (
+    list_remote_files,
+    list_tasks,
+    needs_poll,
+    remote_file_id,
+    settings_for_provider,
+    submit_download,
+)
 
 
 _active_jobs: dict[int, asyncio.Task] = {}
 _runner_task: asyncio.Task | None = None
 _wakeup_tasks: set[asyncio.Task] = set()
+CLAIMABLE_STATUSES = {"pending", "submitting", "downloading"}
 
 
 def _parse_time(value: str) -> datetime | None:
@@ -43,6 +53,10 @@ def _seconds_until(value: str) -> float:
     if parsed is None:
         return 0
     return max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
+
+
+def _retry_after(seconds: int = 15) -> str:
+    return (datetime.now(timezone.utc) + timedelta(seconds=max(3, seconds))).isoformat()
 
 
 def download_concurrency() -> int:
@@ -138,26 +152,23 @@ def _download_job_done(task_id: int, task: asyncio.Task) -> None:
 
 
 def _claimable_jobs(limit: int) -> list[Any]:
-    placeholders = ",".join("?" for _ in ACTIVE_DOWNLOAD_STATUSES)
+    placeholders = ",".join("?" for _ in CLAIMABLE_STATUSES)
     active_ids = set(_active_jobs)
     with connect() as conn:
         rows = conn.execute(
             f"""
             SELECT *
-            FROM download_jobs
+            FROM download_tasks
             WHERE status IN ({placeholders})
-              AND status != 'paused'
             ORDER BY CASE status
-              WHEN 'local_copying' THEN 0
-              WHEN 'remote_completed' THEN 1
-              WHEN 'remote_downloading' THEN 2
-              WHEN 'submitting' THEN 3
-              WHEN 'pending' THEN 4
-              ELSE 5
+              WHEN 'downloading' THEN 0
+              WHEN 'submitting' THEN 1
+              WHEN 'pending' THEN 2
+              ELSE 3
             END, updated_at ASC, id ASC
             LIMIT ?
             """,
-            (*ACTIVE_DOWNLOAD_STATUSES, max(1, int(limit) * 4)),
+            (*CLAIMABLE_STATUSES, max(1, int(limit) * 4)),
         ).fetchall()
     result = []
     for row in rows:
@@ -172,162 +183,320 @@ def _claimable_jobs(limit: int) -> list[Any]:
     return result
 
 
-def _job_row(task_id: int):
+def _task_row(task_id: int):
     with connect() as conn:
-        return conn.execute("SELECT * FROM download_jobs WHERE id=?", (task_id,)).fetchone()
+        return conn.execute("SELECT * FROM download_tasks WHERE id=?", (task_id,)).fetchone()
 
 
-def _update_job(task_id: int, **fields: Any) -> None:
+def _update_task(task_id: int, **fields: Any) -> None:
     if not fields:
         return
     assignments = ", ".join(f"{key}=?" for key in fields)
     values = list(fields.values())
     values.append(task_id)
     with connect() as conn:
-        conn.execute(f"UPDATE download_jobs SET {assignments} WHERE id=?", values)
+        conn.execute(f"UPDATE download_tasks SET {assignments} WHERE id=?", values)
 
 
-def _mark_retryable(task_id: int, row, result: ProcessorResult) -> None:
-    message = (result.message or "等待后重试")[:500]
-    current_status = canonical_download_status(str(row["status"] or "pending"))
-    next_status = current_status
-    remote_wait = False
-    if "远端" in message or "云存储" in message or "下载器" in message:
-        next_status = "remote_downloading"
-        remote_wait = True
-    retry_after = result.retry_after or task_retry_after(get_settings(), int(row["attempts"] or 0) + 1)
-    _update_job(
-        task_id,
-        status=next_status,
-        phase=next_status,
-        retry_after=retry_after,
-        progress=0,
-        progress_text=message if remote_wait else "-",
-        last_error="" if remote_wait else message,
-        updated_at=now(),
-        last_seen_at=now(),
-    )
-    _schedule_download_worker_wakeup(_seconds_until(retry_after))
+def _remote_task_progress(remote: dict[str, Any]) -> dict[str, int]:
+    raw = remote.get("raw") if isinstance(remote.get("raw"), dict) else {}
+    progress_value = remote.get("progress", raw.get("progress"))
+    progress = 0
+    if progress_value not in (None, ""):
+        try:
+            number = float(progress_value)
+            progress = int(number * 100) if number <= 1 else int(number)
+        except (TypeError, ValueError):
+            progress = 0
+    total = 0
+    downloaded = 0
+    speed = 0
+    eta = 0
+    for key in ("total_size", "totalSize", "totalLength", "size"):
+        if raw.get(key) not in (None, ""):
+            try:
+                total = max(total, int(float(raw.get(key))))
+            except (TypeError, ValueError):
+                pass
+    for key in ("downloaded", "completedLength", "completed", "downloaded_size"):
+        if raw.get(key) not in (None, ""):
+            try:
+                downloaded = max(downloaded, int(float(raw.get(key))))
+            except (TypeError, ValueError):
+                pass
+    for key in ("downloadSpeed", "dlspeed", "speed"):
+        if raw.get(key) not in (None, ""):
+            try:
+                speed = max(speed, int(float(raw.get(key))))
+            except (TypeError, ValueError):
+                pass
+    if speed > 0 and total > downloaded:
+        eta = max(0, int((total - downloaded) / speed))
+    return {
+        "progress": max(0, min(99, progress)),
+        "total_size": total,
+        "downloaded_size": downloaded,
+        "speed_bytes": speed,
+        "eta_seconds": eta,
+    }
 
 
-def _mark_terminal(task_id: int, message: str) -> None:
-    ts = now()
-    _update_job(
-        task_id,
-        status="failed",
-        phase="failed",
-        retry_after="",
-        progress=0,
-        progress_text=(message or "下载失败")[:500],
-        last_error=(message or "下载失败")[:2000],
-        updated_at=ts,
-        last_seen_at=ts,
-    )
+def _remote_status(remote: dict[str, Any]) -> str:
+    phase = str(remote.get("phase") or "")
+    if phase == "PHASE_TYPE_COMPLETE":
+        return "completed"
+    if phase == "PHASE_TYPE_ERROR":
+        return "failed"
+    return "downloading"
 
 
-def _mark_completed_if_skipped(task_id: int, message: str) -> None:
-    if "本地文件已存在" not in message:
+def _remote_name(row) -> str:
+    name = str(row["target_name"] or "").strip()
+    if name:
+        return name
+    return Path(str(row["source_ref"] or "")).name
+
+
+def _select_candidate(files: list[dict[str, Any]], target_name: str) -> dict[str, Any] | None:
+    candidates = [item for item in files if not item.get("is_dir")]
+    if not candidates:
+        return None
+    if target_name:
+        target_base = Path(target_name).name
+        exact = next((item for item in candidates if str(item.get("name") or "") == target_base), None)
+        if exact:
+            return exact
+    video_suffixes = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".flv", ".webm"}
+    video = next((item for item in candidates if Path(str(item.get("name") or "")).suffix.lower() in video_suffixes), None)
+    return video or candidates[0]
+
+
+def _upsert_task_file(task_id: int, file_item: dict[str, Any], *, selected: bool = False) -> None:
+    path = str(file_item.get("remote_path") or file_item.get("path") or file_item.get("name") or "")
+    name = str(file_item.get("name") or Path(path).name)
+    if not path and not name:
         return
     ts = now()
-    _update_job(
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO download_task_files
+              (task_id, provider_file_id, file_path, file_name, size, selected, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id, file_path) DO UPDATE SET
+              provider_file_id=excluded.provider_file_id,
+              file_name=excluded.file_name,
+              size=excluded.size,
+              selected=CASE WHEN excluded.selected=1 THEN 1 ELSE download_task_files.selected END,
+              updated_at=excluded.updated_at
+            """,
+            (
+                task_id,
+                remote_file_id(file_item),
+                path or name,
+                name,
+                int(file_item.get("size") or file_item.get("Size") or 0),
+                1 if selected else 0,
+                ts,
+                ts,
+            ),
+        )
+
+
+async def _scan_download_files(settings: dict[str, str], row) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    target_dir = str(row["target_dir"] or "")
+    if not target_dir:
+        return None, []
+    try:
+        files = await list_remote_files(settings, target_dir, recursive=True)
+    except Exception as exc:
+        log("warn", f"下载目标目录扫描失败: task_id={row['id']} target_dir={target_dir} error={str(exc)[:1000]}")
+        return None, []
+    selected = _select_candidate(files, str(row["target_name"] or ""))
+    for item in files:
+        if item.get("is_dir"):
+            continue
+        _upsert_task_file(int(row["id"]), item, selected=selected is item)
+    return selected, files
+
+
+async def _complete_task(task_id: int, row, selected: dict[str, Any] | None, files: list[dict[str, Any]]) -> None:
+    selected_name = str((selected or {}).get("name") or row["target_name"] or _remote_name(row))
+    selected_path = str((selected or {}).get("remote_path") or row["remote_path"] or "")
+    provider_file_id = remote_file_id(selected or {}) or str(row["provider_file_id"] or "")
+    total = sum(int(item.get("size") or item.get("Size") or 0) for item in files if not item.get("is_dir"))
+    if selected and int(selected.get("size") or selected.get("Size") or 0) > 0:
+        total = int(selected.get("size") or selected.get("Size") or 0)
+    ts = now()
+    _update_task(
         task_id,
         status="completed",
         phase="completed",
+        provider_file_id=provider_file_id,
+        remote_path=selected_path,
         retry_after="",
-        progress=100,
-        progress_text="可观看",
         last_error="",
+        progress=100,
+        progress_text="下载完成",
+        total_size=max(0, total),
+        downloaded_size=max(0, total),
         updated_at=ts,
         last_seen_at=ts,
     )
+    record_download_event(
+        task_id,
+        "download.completed",
+        {
+            "file_name": selected_name,
+            "remote_path": selected_path,
+            "provider_file_id": provider_file_id,
+            "total_size": max(0, total),
+        },
+    )
+    log("info", f"下载任务完成: task_id={task_id} title={row['title'] or '-'} file={selected_name or '-'}")
+    try:
+        from .download_event_service import process_pending_download_events
+
+        await process_pending_download_events()
+    except Exception as exc:
+        log("warn", f"下载事件处理失败: task_id={task_id} error={str(exc)[:1000]}")
 
 
-async def process_download_job(task_id: int) -> ProcessorResult:
-    row = _job_row(task_id)
+async def _submit_task(task_id: int, row, settings: dict[str, str]) -> None:
+    source = str(row["source_ref"] or "")
+    target_dir = str(row["target_dir"] or "")
+    target_name = str(row["target_name"] or "")
+    if not source:
+        _update_task(
+            task_id,
+            status="failed",
+            phase="failed",
+            last_error="缺少下载链接",
+            progress_text="缺少下载链接",
+            updated_at=now(),
+            last_seen_at=now(),
+        )
+        record_download_event(task_id, "download.failed", {"message": "缺少下载链接"})
+        return
+    _update_task(task_id, status="submitting", phase="submitting", progress=1, progress_text="正在提交下载器", updated_at=now())
+    result = await submit_download(settings, source, target_dir, target_name)
+    submission_id = ""
+    provider_file_id = ""
+    if isinstance(result, dict):
+        submission_id = str(result.get("task_id") or result.get("id") or "")
+        provider_file_id = str(result.get("file_id") or result.get("file", {}).get("id") or result.get("id") or "")
+    _update_task(
+        task_id,
+        status="downloading",
+        phase="downloading",
+        submission_id=submission_id,
+        provider_file_id=provider_file_id,
+        progress=5,
+        progress_text="下载器已接收任务",
+        updated_at=now(),
+        last_seen_at=now(),
+    )
+
+
+async def process_download_job(task_id: int) -> None:
+    row = _task_row(task_id)
     if not row:
-        return ProcessorResult.skipped("下载任务不存在")
+        return
     status = canonical_download_status(str(row["status"] or "pending"))
     if status in FINAL_DOWNLOAD_STATUSES or status == "paused":
-        return ProcessorResult.skipped("下载任务已结束")
+        return
     if not _is_due(str(row["retry_after"] or "")):
-        return ProcessorResult.skipped("下载任务尚未到重试时间")
-    release_id = int(row["release_id"] or 0)
-    if release_id <= 0:
-        _mark_terminal(task_id, "下载任务缺少 release_id")
-        return ProcessorResult.terminal("下载任务缺少 release_id")
-    ts = now()
+        return
+    settings = settings_for_provider(get_settings(), str(row["provider"] or ""))
     attempts = int(row["attempts"] or 0) + 1
-    log(
-        "info",
-        f"下载任务执行开始: task_id={task_id} release_id={release_id} "
-        f"entry_id={int(row['entry_id'] or 0)} episode={int(row['episode_number'] or 0)} "
-        f"status={status} attempt={attempts}",
-    )
-    _update_job(task_id, attempts=attempts, updated_at=ts, last_seen_at=ts)
-    context = ProcessorContext(
-        task_id=0,
-        pipeline_id=0,
-        run_id=0,
-        step_id=0,
-        step_key="download",
-        processor_key="download",
-        domain_kind=str(row["media_type"] or "library"),
-        subject_type="release",
-        subject_id=release_id,
-        attempts=attempts,
-    )
-    payload = {
-        "entry_id": int(row["entry_id"] or 0),
-        "release_id": release_id,
-        "episode_number": int(row["episode_number"] or 0),
-        "domain_kind": str(row["media_type"] or "library"),
-    }
+    _update_task(task_id, attempts=attempts, updated_at=now(), last_seen_at=now())
     try:
-        result = await process_download(context, payload)
+        if status in {"pending", "submitting"} or not str(row["submission_id"] or ""):
+            selected, files = await _scan_download_files(settings, row)
+            if selected:
+                await _complete_task(task_id, row, selected, files)
+                return
+            await _submit_task(task_id, row, settings)
+            row = _task_row(task_id)
+            if not row:
+                return
+
+        selected, files = await _scan_download_files(settings, row)
+        if selected:
+            await _complete_task(task_id, row, selected, files)
+            return
+
+        message = "等待下载器完成"
+        progress_fields: dict[str, Any] = {}
+        if needs_poll(settings):
+            remote_tasks = await list_tasks(settings)
+            submission_id = str(row["submission_id"] or "")
+            provider_file_id = str(row["provider_file_id"] or "")
+            remote = next(
+                (
+                    item
+                    for item in remote_tasks
+                    if str(item.get("id") or "") in {submission_id, provider_file_id}
+                    or str(item.get("file_id") or "") == provider_file_id
+                ),
+                None,
+            )
+            if remote:
+                remote_status = _remote_status(remote)
+                if remote_status == "failed":
+                    raise RuntimeError(str(remote.get("message") or "下载器任务失败"))
+                progress_fields = _remote_task_progress(remote)
+                message = str(remote.get("message") or "下载中")
+                if remote_status == "completed":
+                    fallback = {
+                        "id": remote.get("file_id") or remote.get("id") or "",
+                        "file_id": remote.get("file_id") or "",
+                        "name": remote.get("name") or str(row["target_name"] or ""),
+                        "remote_path": remote.get("remote_path") or remote.get("file_id") or "",
+                        "size": progress_fields.get("total_size") or 0,
+                    }
+                    _upsert_task_file(task_id, fallback, selected=True)
+                    await _complete_task(task_id, row, fallback, [fallback])
+                    return
+            else:
+                message = "下载器任务已提交，等待文件出现"
+        retry_after = _retry_after(15)
+        fields = {
+            "status": "downloading",
+            "phase": "downloading",
+            "retry_after": retry_after,
+            "progress_text": message[:500],
+            "updated_at": now(),
+            "last_seen_at": now(),
+        }
+        fields.update({key: value for key, value in progress_fields.items() if value})
+        _update_task(task_id, **fields)
+        _schedule_download_worker_wakeup(_seconds_until(retry_after))
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
+        terminal = attempts >= 3
+        status = "failed" if terminal else "downloading"
+        retry_after = "" if terminal else _retry_after(30)
         message = str(exc)[:2000]
-        log("error", f"下载任务执行异常: task_id={task_id} release_id={release_id} error={message}")
-        _mark_terminal(task_id, message)
-        return ProcessorResult.terminal(message)
+        _update_task(
+            task_id,
+            status=status,
+            phase=status,
+            retry_after=retry_after,
+            last_error=message if terminal else "",
+            progress_text=message[:500],
+            updated_at=now(),
+            last_seen_at=now(),
+        )
+        if terminal:
+            record_download_event(task_id, "download.failed", {"message": message})
+            log("error", f"下载任务失败: task_id={task_id} error={message}")
+            try:
+                from .download_event_service import process_pending_download_events
 
-    latest = _job_row(task_id) or row
-    if result.status == "failed_retryable":
-        _mark_retryable(task_id, latest, result)
-    elif result.status in {"failed_terminal", "conflict"}:
-        _mark_terminal(task_id, result.message)
-    elif result.status == "skipped":
-        _mark_completed_if_skipped(task_id, result.message)
-    if result.status == "success":
-        try:
-            from .operation_service import record_operation_event
-
-            record_operation_event(
-                "download",
-                "下载整理完成",
-                f"entry_id={int(row['entry_id'] or 0)} episode={int(row['episode_number'] or 0)}",
-                ref_type="download_job",
-                ref_id=task_id,
-            )
-        except Exception:
-            pass
-    elif result.status in {"failed_retryable", "failed_terminal", "conflict"}:
-        try:
-            from .operation_service import record_operation_event
-
-            record_operation_event(
-                "download",
-                "下载任务异常",
-                result.message or "下载失败",
-                level="error" if result.status != "failed_retryable" else "warn",
-                ref_type="download_job",
-                ref_id=task_id,
-            )
-        except Exception:
-            pass
-    log(
-        "info",
-        f"下载任务执行结束: task_id={task_id} release_id={release_id} "
-        f"entry_id={int(row['entry_id'] or 0)} episode={int(row['episode_number'] or 0)} "
-        f"result={result.status} message={result.message or '-'}",
-    )
-    return result
+                await process_pending_download_events()
+            except Exception as event_exc:
+                log("warn", f"下载失败事件处理失败: task_id={task_id} error={str(event_exc)[:1000]}")
+        else:
+            _schedule_download_worker_wakeup(_seconds_until(retry_after))

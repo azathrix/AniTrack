@@ -125,6 +125,7 @@ async def list_tasks(settings: dict[str, str]) -> list[dict[str, Any]]:
                     "reference_resource": {"id": file_path},
                     "name": file_name or str(torrent.get("name") or task_id),
                     "remote_path": file_path,
+                    "progress": progress,
                     "message": state,
                     "raw": torrent,
                 }

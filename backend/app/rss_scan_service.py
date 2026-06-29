@@ -116,12 +116,12 @@ def episode_snapshot(entry_id: int, episode_number: int) -> dict[str, Any]:
               ORDER BY selected DESC, id DESC
               LIMIT 1
             )
-            LEFT JOIN download_jobs dj ON dj.id=(
+            LEFT JOIN download_tasks dj ON dj.id=(
               SELECT id
-              FROM download_jobs
-              WHERE entry_id=ep.entry_id
-                AND episode_number=ep.episode_number
-                AND status IN ('pending','submitting','remote_downloading','remote_completed','local_copying','running','submitted','downloading')
+              FROM download_tasks
+              WHERE kind='episode'
+                AND user_key LIKE ('episode:' || ep.entry_id || ':' || ep.episode_number || ':%')
+                AND status IN ('pending','submitting','downloading')
               ORDER BY updated_at DESC, id DESC
               LIMIT 1
             )

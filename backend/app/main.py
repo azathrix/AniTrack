@@ -12,7 +12,8 @@ from .config import APP_DIR
 from .auth_service import ensure_auth_defaults, is_public_api, request_user
 from .db import get_settings, init_db, log
 from .download_worker_service import trigger_download_worker
-from .media_service import reset_orphaned_download_jobs
+from .download_event_service import process_pending_download_events
+from .media_service import reset_orphaned_download_tasks
 from .processors import register_builtin_processors
 from .routes import auth, cache, dashboard, discovery, downloads, files, media, operations, resources, rss, runtime, schedules, settings, tasks, uploads
 from .runtime_service import reschedule, scheduler
@@ -25,9 +26,10 @@ async def lifespan(_: FastAPI):
     init_db()
     ensure_auth_defaults()
     sync_download_processor_concurrency(int_setting(get_settings().get("download_concurrency"), 2, 1, 12))
-    recovered = reset_orphaned_download_jobs()
+    recovered = reset_orphaned_download_tasks()
     if recovered:
         log("warn", f"已恢复中断下载状态: {recovered} 个")
+    await process_pending_download_events()
     trigger_download_worker(delay=1)
     register_builtin_processors()
     reschedule()
