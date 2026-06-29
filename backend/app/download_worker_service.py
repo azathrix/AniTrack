@@ -13,6 +13,7 @@ from .download_task_service import (
     record_download_event,
 )
 from .downloader_service import (
+    backend_key,
     list_remote_files,
     list_tasks,
     needs_poll,
@@ -250,6 +251,10 @@ def _remote_status(remote: dict[str, Any]) -> str:
     return "downloading"
 
 
+def _requires_remote_completion(settings: dict[str, str]) -> bool:
+    return backend_key(settings) in {"aria2", "qb"}
+
+
 def _remote_name(row) -> str:
     name = str(row["target_name"] or "").strip()
     if name:
@@ -408,23 +413,26 @@ async def process_download_job(task_id: int) -> None:
     if not _is_due(str(row["retry_after"] or "")):
         return
     settings = settings_for_provider(get_settings(), str(row["provider"] or ""))
+    require_remote_completion = _requires_remote_completion(settings)
     attempts = int(row["attempts"] or 0) + 1
     _update_task(task_id, attempts=attempts, updated_at=now(), last_seen_at=now())
     try:
         if status in {"pending", "submitting"} or not str(row["submission_id"] or ""):
-            selected, files = await _scan_download_files(settings, row)
-            if selected:
-                await _complete_task(task_id, row, selected, files)
-                return
+            if not require_remote_completion:
+                selected, files = await _scan_download_files(settings, row)
+                if selected:
+                    await _complete_task(task_id, row, selected, files)
+                    return
             await _submit_task(task_id, row, settings)
             row = _task_row(task_id)
             if not row:
                 return
 
-        selected, files = await _scan_download_files(settings, row)
-        if selected:
-            await _complete_task(task_id, row, selected, files)
-            return
+        if not require_remote_completion:
+            selected, files = await _scan_download_files(settings, row)
+            if selected:
+                await _complete_task(task_id, row, selected, files)
+                return
 
         message = "等待下载器完成"
         progress_fields: dict[str, Any] = {}
@@ -448,18 +456,22 @@ async def process_download_job(task_id: int) -> None:
                 progress_fields = _remote_task_progress(remote)
                 message = str(remote.get("message") or "下载中")
                 if remote_status == "completed":
-                    fallback = {
-                        "id": remote.get("file_id") or remote.get("id") or "",
-                        "file_id": remote.get("file_id") or "",
-                        "name": remote.get("name") or str(row["target_name"] or ""),
-                        "remote_path": remote.get("remote_path") or remote.get("file_id") or "",
-                        "size": progress_fields.get("total_size") or 0,
-                    }
-                    _upsert_task_file(task_id, fallback, selected=True)
-                    await _complete_task(task_id, row, fallback, [fallback])
+                    selected, files = await _scan_download_files(settings, row)
+                    if selected:
+                        await _complete_task(task_id, row, selected, files)
+                    else:
+                        fallback = {
+                            "id": remote.get("file_id") or remote.get("id") or "",
+                            "file_id": remote.get("file_id") or "",
+                            "name": remote.get("name") or str(row["target_name"] or ""),
+                            "remote_path": remote.get("remote_path") or remote.get("file_id") or "",
+                            "size": progress_fields.get("total_size") or 0,
+                        }
+                        _upsert_task_file(task_id, fallback, selected=True)
+                        await _complete_task(task_id, row, fallback, [fallback])
                     return
             else:
-                message = "下载器任务已提交，等待文件出现"
+                message = "下载器任务已提交，等待状态回传" if require_remote_completion else "下载器任务已提交，等待文件出现"
         retry_after = _retry_after(15)
         fields = {
             "status": "downloading",
