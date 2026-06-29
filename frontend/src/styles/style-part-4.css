@@ -597,6 +597,16 @@
   gap: 12px;
 }
 
+.settings-tab-stack,
+.settings-section-block {
+  display: grid;
+  gap: 14px;
+}
+
+.settings-tab-stack {
+  align-content: start;
+}
+
 .settings-summary-card,
 .summary-row {
   background: #fff;
@@ -1544,6 +1554,15 @@
 
 .account-settings-form {
   margin-top: 14px;
+}
+
+.download-settings-card {
+  max-width: 560px;
+}
+
+.download-settings-card .el-form-item {
+  margin-bottom: 0;
+  margin-top: 12px;
 }
 
 .recent-title-actions {

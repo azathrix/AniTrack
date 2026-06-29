@@ -132,32 +132,50 @@ export default appContextComponent({ draggable, PriorityList })
           </el-tab-pane>
 
           <el-tab-pane label="下载器">
-            <div class="settings-section-toolbar">
-              <div><strong>下载器优先级</strong><span>按顺序尝试可用下载器；详细字段在编辑窗口里配置。</span></div>
-              <div class="settings-toolbar-actions">
-                <el-button plain @click="openProcessorSettings">下载并发 {{ settings.download_concurrency || 2 }}</el-button>
-                <el-button plain @click="openDownloaderDialog(-1)">添加下载器</el-button>
-              </div>
-            </div>
-            <draggable v-model="settings.downloaders" item-key="id" handle=".drag-handle" class="summary-list">
-              <template #item="{ element, index }">
-                <div class="summary-row downloader-summary-row" :class="{ disabled: !element.enabled }">
-                  <span class="drag-handle">⋮⋮</span>
-                  <span class="summary-rank">{{ index + 1 }}</span>
-                  <div class="summary-main">
-                    <strong>{{ element.name || downloaderTypeText(element.type) }}</strong>
-                    <span>{{ downloaderTypeText(element.type) }} · {{ downloaderSummary(element) }}</span>
-                  </div>
-                  <el-switch v-model="element.enabled" />
-                  <el-tag :type="element.enabled ? 'success' : 'info'" size="small">{{ element.enabled ? '启用' : '停用' }}</el-tag>
-                  <div class="summary-actions">
-                    <el-button size="small" plain @click="openDownloaderDialog(index)">编辑</el-button>
-                    <el-button size="small" type="danger" plain @click="removeDownloader(index)">删除</el-button>
+            <div class="settings-tab-stack">
+              <div class="settings-section-block">
+                <div class="settings-section-toolbar">
+                  <div><strong>下载器设置</strong><span>按顺序尝试可用下载器；详细字段在编辑窗口里配置。</span></div>
+                  <div class="settings-toolbar-actions">
+                    <el-button plain @click="openDownloaderDialog(-1)">添加下载器</el-button>
                   </div>
                 </div>
-              </template>
-            </draggable>
-            <el-empty v-if="!(settings.downloaders || []).length" description="暂无下载器，添加一个后保存设置即可使用。" />
+                <draggable v-model="settings.downloaders" item-key="id" handle=".drag-handle" class="summary-list">
+                  <template #item="{ element, index }">
+                    <div class="summary-row downloader-summary-row" :class="{ disabled: !element.enabled }">
+                      <span class="drag-handle">⋮⋮</span>
+                      <span class="summary-rank">{{ index + 1 }}</span>
+                      <div class="summary-main">
+                        <strong>{{ element.name || downloaderTypeText(element.type) }}</strong>
+                        <span>{{ downloaderTypeText(element.type) }} · {{ downloaderSummary(element) }}</span>
+                      </div>
+                      <el-switch v-model="element.enabled" />
+                      <el-tag :type="element.enabled ? 'success' : 'info'" size="small">{{ element.enabled ? '启用' : '停用' }}</el-tag>
+                      <div class="summary-actions">
+                        <el-button size="small" plain @click="openDownloaderDialog(index)">编辑</el-button>
+                        <el-button size="small" type="danger" plain @click="removeDownloader(index)">删除</el-button>
+                      </div>
+                    </div>
+                  </template>
+                </draggable>
+                <el-empty v-if="!(settings.downloaders || []).length" description="暂无下载器，添加一个后保存设置即可使用。" />
+              </div>
+
+              <div class="settings-section-block">
+                <div class="settings-section-toolbar">
+                  <div><strong>下载设置</strong><span>下载任务的通用运行参数。</span></div>
+                </div>
+                <div class="settings-summary-card download-settings-card">
+                  <div class="settings-summary-head">
+                    <h3>下载并发</h3>
+                    <p>同时运行的下载任务数量，保存设置后生效。</p>
+                  </div>
+                  <el-form-item label="并发数量">
+                    <el-input-number v-model="settings.download_concurrency" :min="1" :max="12" />
+                  </el-form-item>
+                </div>
+              </div>
+            </div>
           </el-tab-pane>
 
           <el-tab-pane label="搜索源">
