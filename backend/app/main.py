@@ -14,6 +14,7 @@ from .db import get_settings, init_db, log
 from .download_worker_service import trigger_download_worker
 from .download_event_service import process_pending_download_events
 from .media_service import reset_orphaned_download_tasks
+from .managed_aria2_service import shutdown as shutdown_managed_aria2
 from .processors import register_builtin_processors
 from .routes import auth, cache, dashboard, discovery, downloads, files, media, operations, resources, rss, runtime, schedules, settings, tasks, uploads
 from .runtime_service import reschedule, scheduler
@@ -35,6 +36,7 @@ async def lifespan(_: FastAPI):
     reschedule()
     scheduler.start()
     yield
+    await shutdown_managed_aria2()
     scheduler.shutdown(wait=False)
 
 

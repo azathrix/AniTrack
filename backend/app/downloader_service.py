@@ -9,6 +9,7 @@ import httpx
 
 from . import aria2_service
 from . import local_downloader_service
+from . import managed_aria2_service
 from . import qbittorrent_service
 from . import rclone_service
 from .pikpak_service import build_client, get_cloud_download_url, list_offline_tasks, submit_offline_download
@@ -20,6 +21,7 @@ SUPPORTED_DOWNLOADER_TYPES = {
     "rclone": "rclone",
     "api": "api",
     "local": "local",
+    "managed_aria2": "aria2",
     "aria2": "aria2",
     "qb": "qb",
     "qbittorrent": "qb",
@@ -64,11 +66,13 @@ def active_downloader(settings: dict[str, str]) -> dict[str, Any]:
     rows = configured_downloaders(settings)
     if rows:
         return rows[0]
-    return {
-        "type": settings.get("download_backend") or "rclone",
-        "name": settings.get("download_backend") or "rclone",
-        "_backend": (settings.get("download_backend") or "rclone").strip().lower() or "rclone",
+    fallback_type = (settings.get("download_backend") or "rclone").strip().lower() or "rclone"
+    fallback = {
+        "type": fallback_type,
+        "name": fallback_type,
+        "_backend": SUPPORTED_DOWNLOADER_TYPES.get(fallback_type, fallback_type),
     }
+    return managed_aria2_service.prepare_downloader(settings, fallback)
 
 
 def downloader_for_attempt(settings: dict[str, str], attempts: int) -> dict[str, Any]:
@@ -87,6 +91,7 @@ def failover_exhausted(settings: dict[str, str], attempts: int) -> bool:
 def bind_downloader(settings: dict[str, str], downloader: dict[str, Any]) -> dict[str, str]:
     result = dict(settings)
     active = dict(downloader)
+    active = managed_aria2_service.prepare_downloader(settings, active)
     result[ACTIVE_DOWNLOADER_KEY] = json.dumps(active, ensure_ascii=False)
     backend = str(active.get("_backend") or "").strip().lower()
     if backend:
@@ -107,6 +112,10 @@ def bind_downloader(settings: dict[str, str], downloader: dict[str, Any]) -> dic
         result["pikpak_access_token"] = str(active.get("access_token") or settings.get("pikpak_access_token") or "")
         result["pikpak_refresh_token"] = str(active.get("refresh_token") or settings.get("pikpak_refresh_token") or "")
         result["pikpak_proxy"] = str(active.get("proxy") or settings.get("pikpak_proxy") or "")
+    if str(active.get("type") or "").strip().lower() == "managed_aria2":
+        result["managed_aria2_rpc_port"] = str(active.get("rpc_port") or "")
+        result["managed_aria2_rpc_token"] = str(active.get("token") or "")
+        result["managed_aria2_download_root"] = str(active.get("download_root") or active.get("remote_dir") or "")
     return result
 
 
@@ -162,6 +171,7 @@ async def submit_download(settings: dict[str, str], source: str, target_dir: str
     if backend_key(settings) == "local":
         return await local_downloader_service.submit(settings, source, target_dir, name)
     if backend_key(settings) == "aria2":
+        await managed_aria2_service.ensure_running(settings)
         return await aria2_service.submit(settings, source, target_dir, name)
     if backend_key(settings) == "qb":
         return await qbittorrent_service.submit(settings, source, target_dir, name)
@@ -172,6 +182,7 @@ async def list_tasks(settings: dict[str, str]) -> list[dict[str, Any]]:
     if backend_key(settings) in {"rclone", "local"}:
         return []
     if backend_key(settings) == "aria2":
+        await managed_aria2_service.ensure_running(settings)
         return await aria2_service.list_tasks(settings)
     if backend_key(settings) == "qb":
         return await qbittorrent_service.list_tasks(settings)

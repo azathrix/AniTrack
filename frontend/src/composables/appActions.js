@@ -1247,9 +1247,11 @@ export function createAppActions(app, deps) {
   function defaultDownloader(overrides = {}) {
     return {
       id: `downloader-${Date.now()}`,
-      name: 'PikPak',
-      type: 'pikpak_rclone',
-      remote_dir: '/Temp',
+      name: '内置 aria2',
+      type: 'managed_aria2',
+      remote_dir: '',
+      download_root: '',
+      rpc_port: '',
       rclone_remote: 'pikpak',
       rclone_config_path: '/data/rclone/rclone.conf',
       rclone_command: 'rclone',

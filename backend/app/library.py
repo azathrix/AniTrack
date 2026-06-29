@@ -238,6 +238,7 @@ def expected_local_episode_path(entry: dict, episode_number: int, suffix: str, s
 
 def target_dir(series: dict, settings: dict[str, str]) -> str:
     root = settings.get("library_root") or "/Anime"
+    backend = str(settings.get("download_backend") or "").strip().lower()
     active_json = settings.get("_active_downloader_json") or ""
     if active_json:
         try:
@@ -245,6 +246,7 @@ def target_dir(series: dict, settings: dict[str, str]) -> str:
         except json.JSONDecodeError:
             active = {}
         if isinstance(active, dict):
+            backend = str(active.get("_backend") or backend).strip().lower()
             remote_dir = str(active.get("remote_dir") or "").strip()
             if remote_dir:
                 root = remote_dir
@@ -260,6 +262,16 @@ def target_dir(series: dict, settings: dict[str, str]) -> str:
             if remote_dir:
                 root = remote_dir
                 break
+    if backend in {"aria2", "qb"}:
+        root_path = Path(root).expanduser()
+        if root_path.is_absolute() or root_path.drive:
+            if str(series.get("media_type") or "").lower() == "movie":
+                return str(root_path / render_series_dir(series, settings))
+            return str(
+                root_path
+                / render_series_dir(series, settings)
+                / render_season_dir(int(series.get("season_number") or 1), settings)
+            )
     root = "/" + root.strip("/")
     if str(series.get("media_type") or "").lower() == "movie":
         return "/".join([root, render_series_dir(series, settings)])

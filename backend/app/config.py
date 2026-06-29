@@ -31,6 +31,9 @@ DEFAULT_SETTINGS = {
     "download_concurrency": "2",
     "download_backend": "rclone",
     "local_downloader_root": str(DATA_DIR / "local-downloader"),
+    "managed_aria2_rpc_port": "16800",
+    "managed_aria2_rpc_token": "",
+    "managed_aria2_download_root": str(MEDIA_ROOT / ".anitrack-downloads"),
     "rclone_command": "rclone",
     "rclone_config_path": "/data/rclone/rclone.conf",
     "rclone_remote": "pikpak",
@@ -66,4 +69,3 @@ DEFAULT_SETTINGS = {
     "auth_password_hash": "",
     "auth_secret": "",
 }
-

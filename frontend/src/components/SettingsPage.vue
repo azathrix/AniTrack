@@ -316,6 +316,7 @@ export default appContextComponent({ draggable, PriorityList })
         <el-form-item label="名称"><el-input v-model="downloaderForm.name" placeholder="例如 PikPak" /></el-form-item>
         <el-form-item label="类型">
           <el-select v-model="downloaderForm.type">
+            <el-option label="内置 aria2" value="managed_aria2" />
             <el-option label="PikPak rclone" value="pikpak_rclone" />
             <el-option label="PikPak API" value="pikpak_api" />
             <el-option label="aria2" value="aria2" />
@@ -324,9 +325,20 @@ export default appContextComponent({ draggable, PriorityList })
         </el-form-item>
       </div>
       <div class="form-row">
-        <el-form-item label="远端目录 / 临时目录"><el-input v-model="downloaderForm.remote_dir" placeholder="/Temp" /></el-form-item>
+        <el-form-item :label="downloaderForm.type === 'managed_aria2' ? '本地下载根目录' : '远端目录 / 临时目录'">
+          <el-input
+            v-model="downloaderForm.remote_dir"
+            :placeholder="downloaderForm.type === 'managed_aria2' ? '留空使用媒体库下 .anitrack-downloads' : '/Temp'"
+          />
+        </el-form-item>
         <el-form-item label="失败重试次数"><el-input v-model="downloaderForm.max_attempts" type="number" min="1" /></el-form-item>
       </div>
+      <template v-if="downloaderForm.type === 'managed_aria2'">
+        <div class="form-row">
+          <el-form-item label="RPC 端口"><el-input v-model="downloaderForm.rpc_port" type="number" min="1" placeholder="16800" /></el-form-item>
+          <el-form-item label="RPC Token"><el-input v-model="downloaderForm.token" show-password placeholder="留空自动生成" /></el-form-item>
+        </div>
+      </template>
       <template v-if="downloaderForm.type === 'pikpak_rclone'">
         <div class="form-row">
           <el-form-item label="rclone remote"><el-input v-model="downloaderForm.rclone_remote" placeholder="pikpak" /></el-form-item>

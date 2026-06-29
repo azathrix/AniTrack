@@ -310,9 +310,11 @@ const downloaderDialogOpen = ref(false)
 const downloaderEditingIndex = ref(-1)
 const downloaderForm = reactive({
   id: '',
-  name: '',
-  type: 'pikpak_rclone',
+  name: '内置 aria2',
+  type: 'managed_aria2',
   remote_dir: '',
+  download_root: '',
+  rpc_port: '',
   rclone_remote: '',
   rclone_config_path: '',
   rclone_command: '',
@@ -898,6 +900,7 @@ function searchSourceKindText(kind) {
 
 function downloaderTypeText(type) {
   const map = {
+    managed_aria2: '内置 aria2',
     pikpak_rclone: 'PikPak rclone',
     pikpak_api: 'PikPak API',
     aria2: 'aria2',
@@ -907,6 +910,7 @@ function downloaderTypeText(type) {
 }
 
 function downloaderSummary(item = {}) {
+  if (item.type === 'managed_aria2') return `${item.remote_dir || item.download_root || '默认暂存目录'} · RPC ${item.rpc_port || '16800'}`
   if (item.type === 'pikpak_rclone') return `${item.remote_dir || '/Temp'} · ${item.rclone_remote || 'pikpak'}`
   if (item.type === 'pikpak_api') return `${item.remote_dir || '/Temp'} · ${item.auth_mode === 'password' ? '账号密码' : 'Token'}`
   if (item.type === 'aria2' || item.type === 'qb') return item.rpc_url || '未配置 RPC'

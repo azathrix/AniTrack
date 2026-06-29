@@ -1,0 +1,5 @@
+aria2c.exe
+Source: https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip
+Project: https://github.com/aria2/aria2
+Version: 1.37.0
+License: GPL-2.0-or-later, see COPYING in this directory.

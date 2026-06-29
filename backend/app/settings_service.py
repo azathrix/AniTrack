@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .config import MEDIA_ROOT
 from .database import connect
 from .db import get_settings, now
 from .downloader_service import SUPPORTED_DOWNLOADER_TYPES
@@ -23,15 +24,19 @@ def clean_downloader_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             max_attempts = 3
         enabled_value = item.get("enabled", True)
         enabled = bool_setting(str(enabled_value).lower()) if isinstance(enabled_value, str) else bool(enabled_value)
+        default_remote_dir = str(MEDIA_ROOT / ".anitrack-downloads") if item_type == "managed_aria2" else "/Temp"
+        remote_dir = str(item.get("remote_dir") or item.get("download_root") or default_remote_dir).strip() or default_remote_dir
         row: dict[str, Any] = {
             "id": str(item.get("id") or f"downloader-{index + 1}"),
             "name": str(item.get("name") or item_type).strip() or item_type,
             "type": item_type,
-            "remote_dir": str(item.get("remote_dir") or "/Temp").strip() or "/Temp",
+            "remote_dir": remote_dir,
             "enabled": enabled,
             "max_attempts": max_attempts,
         }
         for key in (
+            "download_root",
+            "rpc_port",
             "rpc_url",
             "url",
             "token",
