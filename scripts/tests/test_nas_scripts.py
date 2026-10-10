@@ -112,17 +112,20 @@ def test_deploy_rejects_bad_input_and_unhealthy_container(deployment):
     assert " logs --tail=60" in log.read_text()
 
 
-def test_upload_copies_source_preserves_nas_data_and_supports_preview(tmp_path):
+@pytest.mark.parametrize("launcher", ["powershell", "batch"])
+def test_upload_copies_source_preserves_nas_data_and_supports_preview(tmp_path, monkeypatch, launcher):
     powershell = os.environ.get("NAS_TEST_POWERSHELL") or shutil.which("powershell") or shutil.which("pwsh")
     if not powershell or os.name != "nt":
         pytest.skip("Windows upload script")
-    project, target = tmp_path / "source", tmp_path / "share" / "anitrack"
+    monkeypatch.setenv("PSExecutionPolicyPreference", "Restricted")
+    project, target = tmp_path / "source folder", tmp_path / "share folder" / "anitrack"
     (project / "scripts").mkdir(parents=True)
     (project / "frontend/public").mkdir(parents=True)
     (project / "data").mkdir()
     target.mkdir(parents=True)
     (target / "data").mkdir()
     shutil.copyfile(ROOT / "scripts/upload-nas.ps1", project / "scripts/upload-nas.ps1")
+    shutil.copyfile(ROOT / "scripts/upload-nas.bat", project / "scripts/upload-nas.bat")
     shutil.copyfile(ROOT / ".gitignore", project / ".gitignore")
     (project / "frontend/public/icon.png").write_bytes(b"new-icon")
     (project / "frontend/public/封面.png").write_bytes(b"unicode-filename")
@@ -133,8 +136,9 @@ def test_upload_copies_source_preserves_nas_data_and_supports_preview(tmp_path):
     subprocess.run(["git", "init", "-q", str(project)], check=True)
 
     def run(*args):
-        return subprocess.run([powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-            str(project / "scripts/upload-nas.ps1"), "-Destination", str(target), *args],
+        command = [str(project / "scripts/upload-nas.bat")] if launcher == "batch" else [
+            powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(project / "scripts/upload-nas.ps1")]
+        return subprocess.run([*command, "-Destination", str(target), *args], cwd=tmp_path,
             capture_output=True, text=True, timeout=30)
 
     assert run("-WhatIf").returncode == 0
@@ -147,3 +151,4 @@ def test_upload_copies_source_preserves_nas_data_and_supports_preview(tmp_path):
     assert (target / "data/anitrick.db").read_bytes() == b"keep-nas-database"
     assert not (target / ".git").exists()
     assert "Uploaded 0 changed files" in run().stdout
+    assert os.environ["PSExecutionPolicyPreference"] == "Restricted"

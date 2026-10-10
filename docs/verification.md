@@ -4,6 +4,7 @@
 
 ## AniTrack 品牌与 NAS 部署脚本（2026-10-10）
 
+- Windows 批处理入口补测：`upload-nas.bat` 与直接 PowerShell 启动各通过一项流程测试；父进程为 `Restricted` 时仍可上传，验证带空格路径、中文文件名、预览与增量复制，父进程执行策略保持不变。
 - `scripts/tests/test_nas_scripts.py`：5 项通过。Windows PowerShell 实际执行上传脚本，验证中文文件名、预览、哈希跳过、NAS 配置与数据库保留；POSIX Shell 验证部署参数持久化、解析密钥保留、构建与权限失败时不启动新服务、健康检查失败退出。Docker 命令使用固定替身，不代表真实容器已构建或启动。
 - 前端生产构建、Ruff 和脚本语法检查通过；OpenAPI 标题同步为 AniTrack。浏览器在 1440px / 390px 检查登录页、Logo、favicon、侧栏标题及无横向溢出，截图保存在 `.artifacts/anitrack-*.png`。
 - 默认部署端口 9527，媒体 `/volume1/Assets3/Media` → `/media`，配置 `/volume1/docker/anitrick/data` → `/config`。上传目标为 `\\InputName\docker\anitrack`。

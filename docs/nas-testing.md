@@ -2,10 +2,12 @@
 
 ## Windows 上传
 
-先在资源管理器中打开 `\\InputName\docker` 并登录。在项目目录运行：
+先在资源管理器中打开 `\\InputName\docker` 并登录，然后双击 `scripts/upload-nas.bat`。窗口会保留上传结果；它仅为本次 PowerShell 进程使用 `Bypass`，不会修改系统执行策略。
+
+也可以在项目目录运行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\upload-nas.ps1
+.\scripts\upload-nas.bat
 ```
 
 默认上传到 `\\InputName\docker\anitrack`。脚本使用 Git 文件清单读取当前工作区，未提交的源码修改也会上传；不会上传 `.git`、本地媒体、数据库、令牌、依赖和构建产物，也不会覆盖 NAS 的 `.env.nas` 或删除 NAS 文件。每个变更文件复制后校验 SHA-256；内容没变的文件跳过。
@@ -13,8 +15,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\upload-nas.ps1
 预览或指定其他共享目录：
 
 ```powershell
-.\scripts\upload-nas.ps1 -WhatIf
-.\scripts\upload-nas.ps1 -Destination '\\NAS地址\docker\anitrack'
+.\scripts\upload-nas.bat -WhatIf
+.\scripts\upload-nas.bat -Destination "\\NAS地址\docker\anitrack"
 ```
 
 ## NAS 部署

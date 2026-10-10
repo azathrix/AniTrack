@@ -19,7 +19,7 @@
 
 ## Docker Compose 启动
 
-Windows 上传到 NAS 并部署到 **9527** 端口，见 [NAS 测试部署](docs/nas-testing.md)。已提供 `scripts/upload-nas.ps1` 和 `scripts/deploy-nas.sh`，默认使用 `/volume1/Assets3/Media` 和 `/volume1/docker/anitrick/data`。
+Windows 双击 `scripts/upload-nas.bat` 上传，NAS 上执行 `scripts/deploy-nas.sh` 部署到 **9527** 端口，见 [NAS 测试部署](docs/nas-testing.md)。默认使用 `/volume1/Assets3/Media` 和 `/volume1/docker/anitrick/data`。
 
 需要 Docker Engine 与 Compose 插件。当前提供源码构建，镜像名 `anitrack:local` 是本地镜像，没有依赖未发布的镜像仓库。
 
