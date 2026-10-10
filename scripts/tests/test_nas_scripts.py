@@ -152,3 +152,14 @@ def test_upload_copies_source_preserves_nas_data_and_supports_preview(tmp_path, 
     assert not (target / ".git").exists()
     assert "Uploaded 0 changed files" in run().stdout
     assert os.environ["PSExecutionPolicyPreference"] == "Restricted"
+    # The uploaded copy is for deployment, not another upload source.
+    for destination, message in [(target, "not from the NAS share"),
+                                 (tmp_path / "other share", "not the source Git repository")]:
+        result = subprocess.run([
+            powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            str(target / "scripts/upload-nas.ps1"), "-Destination", str(destination),
+        ], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+        assert result.returncode != 0
+        assert message in result.stderr
+        assert "fatal: not a git repository" not in result.stderr
+    assert (target / "data/anitrick.db").read_bytes() == b"keep-nas-database"

@@ -14,6 +14,13 @@ function Get-ContentHash([string]$Path) {
     finally { $stream.Dispose(); $sha.Dispose() }
 }
 $sourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$targetRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\', '/')
+if ($targetRoot -eq $sourceRoot -or $targetRoot.StartsWith($sourceRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Run upload-nas.bat from your LOCAL project scripts folder, not from the NAS share. On the NAS, use: sudo sh scripts/deploy-nas.sh'
+}
+if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot '.git'))) {
+    throw "This folder is not the source Git repository: $sourceRoot. Run upload-nas.bat from your LOCAL project scripts folder. NAS deployment copies do not include .git."
+}
 Get-Command git -ErrorAction Stop | Out-Null
 $paths = @('.dockerignore', '.env.example', '.gitattributes', '.gitignore', 'AGENTS.md',
     'Dockerfile', 'compose.yml', 'README.md', 'backend', 'frontend', 'resolver', 'scripts', 'docs', 'upscaler')
@@ -26,10 +33,6 @@ $files = @(& git -C $sourceRoot -c core.quotepath=false ls-files --cached --othe
     })
 if ($LASTEXITCODE -ne 0) { throw 'Cannot read the Git file list.' }
 if ($files.Count -eq 0) { throw 'No deployment files were found.' }
-$targetRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\', '/')
-if ($targetRoot -eq $sourceRoot -or $targetRoot.StartsWith($sourceRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'The upload directory must be outside this project.'
-}
 if (-not $PSCmdlet.ShouldProcess($targetRoot, "Upload $($files.Count) AniTrack source files (preserve NAS settings and data)")) { return }
 $shareParent = Split-Path -Parent $targetRoot
 if (-not (Test-Path -LiteralPath $shareParent -PathType Container)) {
