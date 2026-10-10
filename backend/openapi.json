@@ -928,6 +928,16 @@
               "default": "",
               "title": "Status"
             }
+          },
+          {
+            "name": "library_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Library Id"
+            }
           }
         ],
         "responses": {

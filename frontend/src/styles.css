@@ -721,6 +721,10 @@ h3 {
   align-items: center;
   min-width: 0;
 }
+.library-tabs {
+  max-width: 100%;
+  overflow-x: auto;
+}
 .tabs > button {
   border: 0;
   background: none;

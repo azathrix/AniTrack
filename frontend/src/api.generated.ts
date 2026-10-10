@@ -2598,6 +2598,7 @@ export interface operations {
                 q?: string;
                 kind?: string;
                 status?: string;
+                library_id?: string;
             };
             header?: never;
             path?: never;

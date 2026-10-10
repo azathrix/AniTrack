@@ -48,19 +48,19 @@ import { usePlaybackNavigation } from "../lib/playback";
 
 export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
   const play = usePlaybackNavigation();
-  const [params] = useSearchParams(),
-    [kind, setKind] = useState(""),
+  const [params, setParams] = useSearchParams(),
     [status, setStatus] = useState(""),
     [view, setView] = useState("grid"),
     [selected, setSelected] = useState<string[]>([]),
     [plan, setPlan] = useState<Row | null>(null),
     { run, busy } = useAction();
   const q = params.get("q") || "",
+    libraryId = params.get("library") || "",
     works = useQuery({
-      queryKey: ["works", q, kind, status],
+      queryKey: ["works", q, libraryId, status],
       queryFn: () =>
         api<Work[]>(
-          `/works?q=${encodeURIComponent(q)}&kind=${kind}&status=${status}`,
+          `/works?q=${encodeURIComponent(q)}&library_id=${encodeURIComponent(libraryId)}&status=${status}`,
         ),
       refetchInterval: 10000,
     });
@@ -70,6 +70,13 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
   });
   const [libraryPicker, setLibraryPicker] = useState(false);
   const items = works.data || [];
+  useEffect(() => setSelected([]), [q, libraryId, status]);
+  function selectLibrary(id: string) {
+    const next = new URLSearchParams(params);
+    if (id) next.set("library", id);
+    else next.delete("library");
+    setParams(next);
+  }
   async function scan(id: string) {
     await run(
       () => post(`/libraries/${id}/scan`),
@@ -81,8 +88,10 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
     const result = await run(async () => {
       const files = await api<Row[]>("/files");
       return post("/organization/preview", {
+        library_id: libraryId || undefined,
         file_ids: files
-          .filter((f) => selected.includes(f.work_id) && f.state !== "missing")
+          .filter((f) => selected.includes(f.work_id) && f.state !== "missing"
+            && (!libraryId || f.library_id === libraryId))
           .map((f) => f.id),
       });
     }, "");
@@ -98,7 +107,9 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
             <Button
               variant="outline"
               onClick={() =>
-                libraries.length === 1
+                libraryId
+                  ? scan(libraryId)
+                  : libraries.length === 1
                   ? scan(libraries[0].id)
                   : setLibraryPicker(true)
               }
@@ -117,22 +128,22 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
         }
       />
       <div className="section-toolbar">
-        <div className="tabs">
-          <button className={!kind ? "active" : ""} onClick={() => setKind("")}>
-            全部作品 <span>{items.length}</span>
+        <div className="tabs library-tabs" role="tablist" aria-label="媒体库">
+          <button role="tab" aria-selected={!libraryId} className={!libraryId ? "active" : ""} onClick={() => selectLibrary("")}>
+            全部作品 {!libraryId && works.data && <span>{items.length}</span>}
           </button>
-          <button
-            className={kind === "tv" ? "active" : ""}
-            onClick={() => setKind("tv")}
-          >
-            剧集
-          </button>
-          <button
-            className={kind === "movie" ? "active" : ""}
-            onClick={() => setKind("movie")}
-          >
-            电影
-          </button>
+          {libraries.map((library) => (
+            <button
+              key={library.id}
+              role="tab"
+              aria-selected={libraryId === library.id}
+              className={libraryId === library.id ? "active" : ""}
+              onClick={() => selectLibrary(library.id)}
+            >
+              {library.name}
+              {libraryId === library.id && works.data && <span>{items.length}</span>}
+            </button>
+          ))}
         </div>
         <div className="toolbar-actions">
           <select
@@ -182,12 +193,12 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
       ) : !items.length ? (
         <Empty
           title={
-            q || status || kind
+            q || status || libraryId
               ? "没有符合条件的作品"
               : "你的媒体库，等待第一个故事"
           }
           description={
-            q || status || kind
+            q || status || libraryId
               ? "调整搜索或筛选条件，看看其他作品。"
               : "添加媒体目录并扫描，海报、季集和收录进度就会出现在这里。"
           }

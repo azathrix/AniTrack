@@ -253,13 +253,18 @@ def work_view(db, work):
 
 
 @router.get("/works", response_model=list[WorkView])
-def works(q: str = "", kind: str = "", status: str = ""):
+def works(q: str = "", kind: str = "", status: str = "", library_id: str = ""):
     with session() as db:
         query = select(Work).order_by(Work.created_at.desc())
         if q:
             query = query.where(Work.title.contains(q) | Work.original_title.contains(q))
         if kind:
             query = query.where(Work.kind == kind)
+        if library_id:
+            files_in_library = select(MediaFile.id).where(
+                MediaFile.work_id == Work.id, MediaFile.library_id == library_id, MediaFile.state != "missing",
+            ).exists()
+            query = query.where((Work.library_id == library_id) | files_in_library)
         result = [work_view(db, work) for work in db.scalars(query)]
         if status == "missing":
             result = [r for r in result if r["missing"]]
