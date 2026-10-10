@@ -1090,7 +1090,7 @@ export function SettingsPage() {
                       }
                     />
                   </Field>
-                  <Field label="番剧助手看到的目录">
+                  <Field label="AniTrack 看到的目录">
                     <PathInput
                       value={m.local}
                       onChange={(v) =>

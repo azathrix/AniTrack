@@ -1,23 +1,23 @@
 services:
   anitrick:
-    image: anitrick:local
+    image: anitrack:local
     build: .
-    container_name: anitrick
+    container_name: anitrack
     restart: unless-stopped
     init: true
     user: "${PUID:-1000}:${PGID:-1000}"
     ports:
-      - "${PORT:-8080}:8080"
+      - "${PORT:-9527}:8080"
     environment:
       TZ: ${TZ:-Asia/Hong_Kong}
       ANITRICK_CONFIG_DIR: /config
-      ANITRICK_ALLOWED_ROOTS: /data
+      ANITRICK_ALLOWED_ROOTS: ${MEDIA_CONTAINER_PATH:-/media}
       ANITRICK_RESOLVER_URL: ${RESOLVER_URL:-}
       ANITRICK_RESOLVER_TOKEN: ${RESOLVER_TOKEN:-}
       ANITRICK_SECURE_COOKIE: ${SECURE_COOKIE:-false}
     volumes:
       - ${CONFIG_PATH:-./data/config}:/config
-      - ${MEDIA_PATH:-./data/media}:/data
+      - ${MEDIA_PATH:-./data/media}:${MEDIA_CONTAINER_PATH:-/media}
     stop_grace_period: 45s
     security_opt:
       - no-new-privileges:true
@@ -25,7 +25,7 @@ services:
 
   resolver:
     profiles: [browser]
-    image: anitrick-resolver:local
+    image: anitrack-resolver:local
     build: ./resolver
     restart: unless-stopped
     init: true

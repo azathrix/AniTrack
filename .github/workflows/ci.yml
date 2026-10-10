@@ -20,6 +20,7 @@ jobs:
       - run: pip install -r backend/requirements.lock -e './backend[test]'
       - run: python -m ruff check --config backend/pyproject.toml backend/app resolver/server.py
       - run: python -m pytest backend/tests -q
+      - run: python -m pytest scripts/tests -q
       - run: python scripts/export_openapi.py
       - run: corepack enable && corepack prepare pnpm@11.25.0 --activate
       - run: pnpm install --frozen-lockfile

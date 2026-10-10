@@ -10,7 +10,7 @@ from fastapi import FastAPI, Header, HTTPException
 from playwright.async_api import async_playwright
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Anitrick resolver")
+app = FastAPI(title="AniTrack resolver")
 semaphore = asyncio.Semaphore(1)
 
 

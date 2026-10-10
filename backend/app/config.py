@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     rule_catalog_url: str = "https://raw.githubusercontent.com/Predidit/KazumiRules/main/index.json"
     secure_cookie: bool = False
     scheduler: bool = True
-    user_agent: str = "Anitrick/0.1.0 (NAS media manager)"
+    user_agent: str = "AniTrack/0.1.0 (NAS media manager)"
 
     @property
     def roots(self) -> list[Path]:

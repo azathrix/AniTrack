@@ -50,7 +50,7 @@ async def lifespan(app):
         await asyncio.gather(task, return_exceptions=True)
 
 
-app = FastAPI(title="番剧助手 API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="AniTrack API", version="0.1.0", lifespan=lifespan)
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_admin)])
 attempts = {}
 

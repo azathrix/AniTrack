@@ -1,4 +1,6 @@
-# 番剧助手 · Anitrick
+# AniTrack
+
+<img src="frontend/public/anitrack-logo.png" alt="AniTrack" width="240">
 
 运行在 NAS 上的媒体管理与追番 Web 应用。把发现、下载、匹配、整理和 Jellyfin 收录连接起来，桌面与手机均可使用。
 
@@ -17,7 +19,9 @@
 
 ## Docker Compose 启动
 
-需要 Docker Engine 与 Compose 插件。当前提供源码构建，镜像名 `anitrick:local` 是本地镜像，没有依赖未发布的镜像仓库。
+Windows 上传到 NAS 并部署到 **9527** 端口，见 [NAS 测试部署](docs/nas-testing.md)。已提供 `scripts/upload-nas.ps1` 和 `scripts/deploy-nas.sh`，默认使用 `/volume1/Assets3/Media` 和 `/volume1/docker/anitrick/data`。
+
+需要 Docker Engine 与 Compose 插件。当前提供源码构建，镜像名 `anitrack:local` 是本地镜像，没有依赖未发布的镜像仓库。
 
 ```sh
 cp .env.example .env
@@ -27,14 +31,14 @@ sudo chown -R 1000:1000 data/config data/media
 docker compose up -d --build
 ```
 
-编辑 `.env` 中的 `CONFIG_PATH`、`MEDIA_PATH`、`PUID`、`PGID` 后，再在浏览器访问 `http://NAS地址:8080` 创建管理员。上面的权限命令只针对新建的示例目录；已有媒体应沿用 NAS 的用户与 ACL 设置。
+编辑 `.env` 中的 `CONFIG_PATH`、`MEDIA_PATH`、`PUID`、`PGID` 后，再在浏览器访问 `http://NAS地址:9527` 创建管理员。上面的权限命令只针对新建的示例目录；已有媒体应沿用 NAS 的用户与 ACL 设置。
 
 配置向导顺序：
 
-1. 添加 `/data/tv`、`/data/movies` 等媒体目录，并检查读写权限。
+1. 添加 `/media/tv`、`/media/movies` 等媒体目录，并检查读写权限。
 2. 设置 TMDB API Read Access Token。Bangumi 令牌可选，Jellyfin 连接可选。
 3. 接入下载器、测试连接，填写下载器路径到应用路径的映射。
-4. 设置本地下载目录 `/data/downloads`，添加 RSS 或导入 Kazumi 规则。
+4. 设置本地下载目录 `/media/downloads`，添加 RSS 或导入 Kazumi 规则。
 5. 扫描媒体，正常匹配结果直接在媒体库查看；仅需人工确认的项目进入“整理”。要移动、改名正常作品，可在媒体库勾选后预览；需要持续自动归档时再明确启用媒体库自动整理或创建追番规则。
 
 详细说明见 [NAS 部署与备份](docs/deployment.md)、[使用与故障处理](docs/usage.md)。

@@ -6,6 +6,12 @@
 **/.pytest_cache
 data
 .env
+.env.*
+**/*.token
+**/secret.key
+**/*.db
+**/*.db-*
+Anitrick-Upscaler.exe
 **/test-results
 **/playwright-report
 .artifacts

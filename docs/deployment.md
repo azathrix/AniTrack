@@ -1,15 +1,17 @@
 # NAS 部署与备份
 
+按本项目的群晖目录、9527 端口一键上传与部署，见 [NAS 测试部署](nas-testing.md)。
+
 ## 挂载布局
 
-推荐把同一个 NAS 共享根目录一次挂载到 `/data`。这样下载区和媒体库的真实文件系统关系能够在容器内保留。
+推荐把同一个 NAS 共享根目录一次挂载到 `/media`。这样下载区和媒体库的真实文件系统关系能够在容器内保留。
 
 ```text
 /NAS本地磁盘/anitrick/config  → /config
-/NAS共享/media               → /data
-  downloads/                  /data/downloads
-  tv/                         /data/tv
-  movies/                     /data/movies
+/NAS共享/media               → /media
+  downloads/                  /media/downloads
+  tv/                         /media/tv
+  movies/                     /media/movies
 ```
 
 `/config` 包含 SQLite、密钥、设置、图片缓存和备份，应位于 NAS 本地磁盘。不要把运行中的 SQLite 数据库放到 SMB/NFS 挂载上。媒体目录可以跨文件系统，跨盘整理会先复制并校验，成功后才删除源文件。
@@ -18,15 +20,15 @@
 
 ## 下载器路径映射
 
-下载器与番剧助手可能看到不同路径。例如同一文件：
+下载器与 AniTrack 可能看到不同路径。例如同一文件：
 
 | 位置 | 路径 |
 | --- | --- |
 | NAS | `/volume1/media/downloads/episode.mkv` |
 | qBittorrent 容器 | `/downloads/episode.mkv` |
-| 番剧助手容器 | `/data/downloads/episode.mkv` |
+| AniTrack 容器 | `/media/downloads/episode.mkv` |
 
-在下载器设置中添加 `remote=/downloads`、`local=/data/downloads`，默认保存目录填下载器可见的 `/downloads`。路径映射采用最长目录前缀匹配，不能超出应用允许的挂载范围。
+在下载器设置中添加 `remote=/downloads`、`local=/media/downloads`，默认保存目录填下载器可见的 `/downloads`。路径映射采用最长目录前缀匹配，不能超出应用允许的挂载范围。
 
 在容器中，`127.0.0.1` 指容器自身。下载器运行在另一容器时使用同一 Docker 网络上的服务名，或 NAS 的局域网地址。不要把宿主机上的 `localhost` 原样填入应用。
 
@@ -34,9 +36,10 @@
 
 | `.env` | 默认 | 含义 |
 | --- | --- | --- |
-| `PORT` | `8080` | 宿主机 Web 端口 |
+| `PORT` | `9527` | 宿主机 Web 端口 |
 | `CONFIG_PATH` | `./data/config` | 本地配置目录 |
 | `MEDIA_PATH` | `./data/media` | 媒体共享根目录 |
+| `MEDIA_CONTAINER_PATH` | `/media` | 容器内媒体根目录，可兼容现有挂载 |
 | `PUID` / `PGID` | `1000` | 运行身份 |
 | `TZ` | `Asia/Hong_Kong` | 时间与播出日期判断 |
 | `SECURE_COOKIE` | `false` | 通过 HTTPS 访问时可设为 `true` |
@@ -86,7 +89,7 @@ NFO 更新不再生成 `.nfo.*.bak` 文件，已有备份不会自动删除。�
 Compose 在当前 NAS 架构上本地构建。若需要在其他机器构建并导入 NAS：
 
 ```sh
-docker buildx build --platform linux/amd64 -t anitrick:local --load .
+docker buildx build --platform linux/amd64 -t anitrack:local --load .
 docker buildx build --platform linux/arm64 -t anitrick:arm64 --output type=docker,dest=anitrick-arm64.tar .
 ```
 

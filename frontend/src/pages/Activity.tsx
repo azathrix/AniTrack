@@ -400,7 +400,7 @@ export function DownloadsPage() {
             setStatus("");
           }}
         >
-          <option value="managed">番剧助手管理的任务</option>
+          <option value="managed">AniTrack 管理的任务</option>
           {downloaders.map((d) => (
             <option key={d.id} value={d.id}>
               {d.name} · 全部任务

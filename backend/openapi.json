@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "番剧助手 API",
+    "title": "AniTrack API",
     "version": "0.1.0"
   },
   "paths": {

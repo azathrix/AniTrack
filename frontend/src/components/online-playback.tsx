@@ -36,7 +36,7 @@ function WatchScreen({ work, storageKey, onBack }: { work: Row; storageKey: stri
   const seasons = [...new Set<number>(files.map(f => f.season ?? 1))];
   useEffect(() => {
     const previous = document.title;
-    document.title = `${title} · 番剧助手`;
+    document.title = `${title} · AniTrack`;
     window.scrollTo(0, 0);
     return () => { document.title = previous; };
   }, [title]);

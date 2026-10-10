@@ -75,38 +75,11 @@ function Auth({
       <div className="auth-story">
         <div className="brand">
           <span className="brand-mark">
-            <Clapperboard size={23} />
+            <img src="/anitrack-icon.png" alt="" />
           </span>
-          <strong>番剧助手</strong>
+          <strong>AniTrack</strong>
         </div>
-        <div className="auth-copy">
-          <span className="eyebrow">A HOME FOR YOUR STORIES</span>
-          <h1>
-            好故事，
-            <br />
-            值得好好收藏。
-          </h1>
-          <p>
-            从发现一部番，到整理好每一集。
-            <br />
-            让你的媒体库，慢慢长成喜欢的样子。
-          </p>
-          <div className="story-frames">
-            <div>
-              <i />
-              <span>发现</span>
-            </div>
-            <div>
-              <i />
-              <span>收藏</span>
-            </div>
-            <div>
-              <i />
-              <span>期待下一集</span>
-            </div>
-          </div>
-        </div>
-        <small>你的媒体，你的 NAS，你自己的空间。</small>
+        <img className="auth-logo" src="/anitrack-logo.png" alt="AniTrack" />
       </div>
       <div className="auth-form">
         <span className="step-kicker">
@@ -206,12 +179,9 @@ export default function App() {
         <aside className={`sidebar ${mobile ? "open" : ""}`}>
           <NavLink to="/" className="brand" onClick={() => setMobile(false)}>
             <span className="brand-mark">
-              <Clapperboard size={23} />
+              <img src="/anitrack-icon.png" alt="" />
             </span>
-            <span>
-              <strong>番剧助手</strong>
-              <small>ANITRICK</small>
-            </span>
+            <strong>AniTrack</strong>
           </NavLink>
           <nav>
             {navigation.map(({ path, label, icon: Icon }) => (
@@ -247,7 +217,7 @@ export default function App() {
               <span>设置</span>
             </NavLink>
             <div className="sidebar-footer">
-              <span>番剧助手 v0.1.0</span>
+              <span>AniTrack v0.1.0</span>
               <button
                 aria-label="退出登录"
                 onClick={async () => {
