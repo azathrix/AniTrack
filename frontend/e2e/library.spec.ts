@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 
-test("媒体库按自建库切换，筛选和批量操作不串库", async ({ page }, info) => {
+test("媒体库按自建库切换，筛选和扫描不串库", async ({ page }, info) => {
   const libraries = [
     { id: "anime", name: "动画收藏", kind: "tv" },
     { id: "series", name: "电视剧收藏", kind: "tv" },
@@ -11,8 +11,6 @@ test("媒体库按自建库切换，筛选和批量操作不串库", async ({ pa
     { id: "two", title: "电视剧作品", library_id: "series", kind: "tv", confirmed: false, total: 0, file_count: 1 },
   ];
   let scanned = "";
-  let previewed: string[] = [];
-  let previewLibrary = "";
   await page.route("**/api/v1/**", route => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith("/auth/status")) return route.fulfill({ json: { initialized: true, authenticated: true } });
@@ -26,15 +24,6 @@ test("媒体库按自建库切换，筛选和批量操作不串库", async ({ pa
       return route.fulfill({ json: works.filter(work => (!library || work.library_id === library)
         && (status !== "unmatched" || !work.confirmed)) });
     }
-    if (url.pathname.endsWith("/files")) return route.fulfill({ json: [
-      { id: "local-file", work_id: "one", library_id: "anime", state: "matched" },
-      { id: "other-library-file", work_id: "one", library_id: "series", state: "matched" },
-    ] });
-    if (url.pathname.endsWith("/organization/preview")) {
-      previewed = route.request().postDataJSON().file_ids;
-      previewLibrary = route.request().postDataJSON().library_id;
-      return route.fulfill({ status: 400, json: { detail: "测试仅检查预览范围" } });
-    }
     return route.fulfill({ json: {} });
   });
   await page.goto("/");
@@ -44,10 +33,8 @@ test("媒体库按自建库切换，筛选和批量操作不串库", async ({ pa
   await tabs.getByRole("tab", { name: "动画收藏" }).click();
   await expect(page.locator(".work-card")).toHaveCount(1);
   await expect(page.getByRole("heading", { name: "动画作品", exact: true })).toBeVisible();
-  await page.locator(".card-select input").check();
-  await page.getByRole("button", { name: "预览整理", exact: true }).click();
-  await expect.poll(() => previewed).toEqual(["local-file"]);
-  expect(previewLibrary).toBe("anime");
+  await expect(page.locator(".work-card input[type=checkbox]")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "预览整理", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "扫描媒体", exact: true }).click();
   await expect.poll(() => scanned).toBe("anime");
   await tabs.getByRole("tab", { name: "电视剧收藏" }).click();

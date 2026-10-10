@@ -3229,30 +3229,7 @@ td.file-title small {
   border: 1px solid var(--border);
   border-radius: 12px;
 }
-.organization-feedback {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  padding: 16px 20px;
-  margin-bottom: 20px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface);
-}
-.organization-feedback p {
-  font-size: 12px;
-  margin-top: 5px;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-.organization-feedback progress {
-  width: min(320px, 100%);
-  height: 6px;
-  margin-top: 10px;
-  accent-color: var(--primary);
-}
+.organization-task-states { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .organization-pagination {
   display: flex;
   align-items: center;

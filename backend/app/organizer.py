@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from .db import get_setting, session
 from .media import SUBTITLE_EXTENSIONS, work_ids
-from .models import Episode, Library, MediaFile, OrganizationPlan, Season, Work
+from .models import Episode, Library, MediaFile, OrganizationPlan, Season, Work, now
 from .network import client, provider_config
 from .nfo import write_nfo
 from .paths import checked_path, digest, safe_move
@@ -46,6 +46,7 @@ def make_plan(db, file_ids: list[str], library_id=None, templates=None):
         entry = {"file_id": media.id, "source": media.path, "size": media.size, "mtime": media.mtime,
                  "title": work.title if work else Path(media.path).name, "status": "ready", "operations": [], "work_id": media.work_id,
                  "season": media.season, "episode": media.episode, "library_id": library.id if library else None}
+        entry.update(kind=work.kind if work else library.kind if library else "tv", episode_end=media.episode_end)
         try:
             if not work or not work.confirmed:
                 raise ValueError("请先确认作品匹配")
@@ -135,6 +136,9 @@ async def execute_plan(plan_id, report):
         if entry["status"] == "completed":
             continue
         try:
+            entry["status"] = "running"
+            entry.pop("error", None)
+            _save(plan_id, entries)
             with session() as db:
                 media = db.get(MediaFile, entry["file_id"])
                 if (media.work_id, media.season, media.episode) != (entry["work_id"], entry["season"], entry["episode"]):
@@ -190,6 +194,7 @@ async def execute_plan(plan_id, report):
             for url, destination in images:
                 await artwork(url, destination)
             entry["status"] = "completed"
+            entry["completed_at"] = now()
             entry.pop("error", None)
         except Exception as error:
             entry.update(status="failed", error=str(error))

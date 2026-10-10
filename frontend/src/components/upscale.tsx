@@ -62,7 +62,6 @@ export function UpscaleSettings() {
     <div className="detail-actions"><Button disabled={busy} onClick={() => run(() => put("/upscale/settings", draft), "超分设置已保存")}>保存设置</Button>
       <Button variant="outline" disabled={busy} onClick={() => { setStatus(""); run(async () => { const result = await post<Row>("/upscale/test", draft); setStatus(`连接正常 · ${result.engine}`); }, "节点连接正常"); }}>测试连接</Button></div>
     {status && <p role="status">{status}</p>}
-    <Button variant="ghost" asChild><Link to="/upscale">超分任务</Link></Button>
   </section>;
 }
 

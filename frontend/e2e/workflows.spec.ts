@@ -199,16 +199,10 @@ test("电影整理完成后移出待处理，季集无需确认", async ({ page 
     page.getByRole("button", { name: "待处理", exact: true }),
   ).toHaveClass("active");
   await expect(fileRow).toHaveCount(0);
-  await page.getByRole("button", { name: "整理记录", exact: true }).click();
-  await page
-    .locator(".choice-row")
-    .filter({ hasText: "已完成" })
-    .first()
-    .click();
-  const record = page.getByRole("dialog");
-  await expect(
-    record.getByRole("heading", { name: "整理已完成" }),
-  ).toBeVisible();
+  await page.getByRole("button", { name: "已整理", exact: true }).click();
+  const record = page.getByRole("region", { name: `作品 ${title}`, exact: true });
+  await expect(record.getByText("已整理", { exact: true })).toBeVisible();
+  await expect(record.getByRole("button", { name: "清除", exact: true })).toBeVisible();
   await expect(
     record.getByRole("button", { name: "确认", exact: true }),
   ).toHaveCount(0);

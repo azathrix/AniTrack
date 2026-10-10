@@ -15,6 +15,10 @@ class LibraryInput(BaseModel):
     scan_minutes: int = Field(default=60, ge=5, le=10080)
 
 
+class OrganizationCleanupInput(BaseModel):
+    ids: list[str] = Field(min_length=1)
+
+
 class DownloaderInput(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     kind: Literal["qbittorrent", "transmission", "aria2"]

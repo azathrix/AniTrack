@@ -26,6 +26,7 @@ from .models import (Admin, DownloadTask, Downloader, Episode, EpisodeMapping, E
                      Job, Library, MediaFile, OrganizationPlan, Resource, Rule, Season, Session, Subscription, TorrentPreview, Work, now)
 from .network import client, http_url
 from .organizer import make_plan
+from .organization_history import cleanup_history, history_entries
 from .paths import checked_path
 from .playback import router as playback_router
 from .providers import Bangumi, PROVIDERS, metadata_source, save_metadata
@@ -33,7 +34,7 @@ from .resources import KazumiProvider, validate_rule
 from .review import file_views
 from .rule_catalog import get_catalog, install_document, install_from_catalog, read_json, rule_url
 from .rss import router as rss_router
-from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, LibraryInput, LoginInput, SubscriptionInput, WebsiteInput, WorkView
+from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, LibraryInput, LoginInput, OrganizationCleanupInput, SubscriptionInput, WebsiteInput, WorkView
 from .security import decrypt, encrypt, hasher, new_session, require_admin
 from .subscriptions import preview_subscription
 from .transfers import enqueue_download
@@ -461,6 +462,18 @@ def execute_organization(identity: str):
         if downloads:
             return row(enqueue(db, "organize", {"plan_id": identity, "download_ids": [t.id for t in downloads]}))
         return row(enqueue(db, "organize", {"plan_id": identity}))
+
+
+@router.get("/organization/history")
+def organization_history():
+    with session() as db:
+        return history_entries(db)
+
+
+@router.post("/organization/history/cleanup")
+def clear_organization_history(data: OrganizationCleanupInput):
+    with session() as db:
+        return cleanup_history(db, data.ids)
 
 
 def downloader_view(item):
@@ -1194,6 +1207,10 @@ def retry_job(identity: str):
         job = get(db, Job, identity)
         if job.state != "failed":
             raise ValueError("仅失败任务可重试")
+        if job.kind in {"organize", "archive"}:
+            from .file_tasks import assert_files_idle
+            plan = get(db, OrganizationPlan, job.payload["plan_id"])
+            assert_files_idle(db, [entry["file_id"] for entry in plan.entries], ignore_job=job.id)
         if job.kind == "upscale":
             if job.payload.get("hidden"):
                 raise ValueError("任务已清理，请重新选择文件")

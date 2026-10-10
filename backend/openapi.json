@@ -1568,6 +1568,58 @@
         }
       }
     },
+    "/api/v1/organization/history": {
+      "get": {
+        "summary": "Organization History",
+        "operationId": "organization_history_api_v1_organization_history_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/organization/history/cleanup": {
+      "post": {
+        "summary": "Clear Organization History",
+        "operationId": "clear_organization_history_api_v1_organization_history_cleanup_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganizationCleanupInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/downloaders": {
       "get": {
         "summary": "Downloaders",
@@ -3917,6 +3969,23 @@
         },
         "type": "object",
         "title": "NodeInput"
+      },
+      "OrganizationCleanupInput": {
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Ids"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ids"
+        ],
+        "title": "OrganizationCleanupInput"
       },
       "PlaybackInput": {
         "properties": {

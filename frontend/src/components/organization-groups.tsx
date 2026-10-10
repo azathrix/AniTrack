@@ -3,24 +3,34 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import type { Row } from "../api";
 import { Badge, CheckBox, Poster } from "./shared";
 import { Button } from "./ui/button";
-import { bytes } from "../lib/utils";
+import { bytes, date } from "../lib/utils";
 
 export function OrganizationGroups({
   files,
   selection,
   onSelect,
   onMatch,
+  onCleanup,
+  onRetry,
+  history = false,
+  busy = false,
 }: {
   files: Row[];
   selection: string[];
   onSelect: (ids: string[]) => void;
   onMatch?: (ids: string[]) => void;
+  onCleanup?: (ids: string[]) => void;
+  onRetry?: (jobId: string) => void;
+  history?: boolean;
+  busy?: boolean;
 }) {
   const [closedWorks, setClosedWorks] = useState<Set<string>>(new Set());
   const [openSeasons, setOpenSeasons] = useState<Record<string, boolean>>({});
   const [pages, setPages] = useState<Record<string, number>>({});
   const [workPage, setWorkPage] = useState(1);
   const chosen = new Set(selection);
+  const locked = (file: Row) => ["queued", "running"].includes(file.organization_job?.state)
+    || ["queued", "running"].includes(file.attention_state);
   const grouped = new Map<string, Row[]>();
   for (const file of files) {
     const key = file.work_id || file.parsed?.folder_key || file.id;
@@ -28,18 +38,19 @@ export function OrganizationGroups({
   }
   function toggle(rows: Row[], selected: boolean) {
     const next = new Set(selection);
-    rows.forEach((file) =>
+    rows.filter(file => !locked(file)).forEach((file) =>
       selected ? next.add(file.id) : next.delete(file.id),
     );
     onSelect([...next]);
   }
   function selector(rows: Row[], label: string, visible: string) {
+    rows = rows.filter(file => !locked(file));
     const count = rows.filter((file) => chosen.has(file.id)).length;
     return (
       <CheckBox
         label={visible}
         ariaLabel={label}
-        checked={count === rows.length}
+        checked={rows.length > 0 && count === rows.length}
         indeterminate={count > 0 && count < rows.length}
         onChange={(value) => toggle(rows, value)}
       />
@@ -84,10 +95,14 @@ export function OrganizationGroups({
                     {first.kind === "movie"
                       ? "电影"
                       : `${seasons.size} 个季集分组`}{" "}
-                    · {rows.length} 个待处理文件 · 已选{" "}
+                    · {rows.length} {history ? "条记录" : "个待处理文件"} · 已选{" "}
                     {rows.filter((file) => chosen.has(file.id)).length} 个
                   </p>
                   {selector(rows, `全选作品 ${title}`, "全选作品")}
+                  {!history && <div className="organization-task-states">{[["running", "整理中"], ["queued", "排队中"], ["failed", "失败"]].map(([state, label]) => {
+                    const count = rows.filter(file => file.attention_state === state).length;
+                    return count ? <Badge key={state} state={state}>{label} {count}</Badge> : null;
+                  })}</div>}
                 </div>
                 <Button
                   variant="ghost"
@@ -177,10 +192,10 @@ export function OrganizationGroups({
                               <thead>
                                 <tr>
                                   <th />
-                                  <th>当前文件</th>
+                                  <th>{history ? "归档文件" : "当前文件"}</th>
                                   <th>集数</th>
                                   <th>大小</th>
-                                  <th>待办原因</th>
+                                  <th>状态</th>
                                   <th />
                                 </tr>
                               </thead>
@@ -190,7 +205,8 @@ export function OrganizationGroups({
                                     <td>
                                       <input
                                         type="checkbox"
-                                        aria-label={`选择文件 ${file.path.split(/[\\/]/).pop()}`}
+                                        aria-label={`选择${history ? "记录" : "文件"} ${file.path.split(/[\\/]/).pop()}`}
+                                        disabled={busy || locked(file)}
                                         checked={chosen.has(file.id)}
                                         onChange={(event) =>
                                           toggle([file], event.target.checked)
@@ -204,8 +220,10 @@ export function OrganizationGroups({
                                       <small title={file.path}>
                                         {file.path}
                                       </small>
+                                      {history && file.source !== file.path && <small title={file.source}>原路径：{file.source}</small>}
+                                      {history && file.completed_at && <small>{date(file.completed_at)}</small>}
                                       <small className="muted">
-                                        {file.attention_reason}
+                                        {!["queued", "running"].includes(file.attention_state) && file.attention_reason}
                                       </small>
                                     </td>
                                     <td>
@@ -222,15 +240,18 @@ export function OrganizationGroups({
                                           file.attention_state || file.state
                                         }
                                       >
-                                        {file.attention_state === "matched"
+                                        {history ? "已整理" : file.attention_state === "running" ? "整理中" : file.attention_state === "matched"
                                           ? "待整理"
                                           : undefined}
                                       </Badge>
                                     </td>
                                     <td>
+                                      {onCleanup && <Button variant="ghost" size="sm" disabled={busy} onClick={() => onCleanup([file.id])}>清除</Button>}
+                                      {onRetry && file.organization_job?.state === "failed" && <Button variant="outline" size="sm" disabled={busy} onClick={() => onRetry(file.organization_job.id)}>重试</Button>}
                                       {onMatch && <Button
                                         variant="ghost"
                                         size="sm"
+                                        disabled={busy || locked(file)}
                                         onClick={() => onMatch([file.id])}
                                       >
                                         匹配

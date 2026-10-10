@@ -4,15 +4,22 @@ from pathlib import Path
 from sqlalchemy import select
 
 from .models import DownloadTask, Library, MediaFile, OrganizationPlan, Work
+from .organization_history import plan_jobs
 
 
 def file_views(db):
     works = {work.id: work for work in db.scalars(select(Work))}
     libraries = {library.id: library for library in db.scalars(select(Library))}
     plans = {}
+    jobs = plan_jobs(db)
     for plan in db.scalars(select(OrganizationPlan).order_by(OrganizationPlan.created_at.desc())):
         for entry in plan.entries:
-            plans.setdefault(entry["file_id"], (plan, entry))
+            current = plans.get(entry["file_id"])
+            job = jobs.get(plan.id)
+            current_job = jobs.get(current[0].id) if current else None
+            if not current or (job and job.state in {"queued", "running"}
+                    and not (current_job and current_job.state in {"queued", "running"})):
+                plans[entry["file_id"]] = (plan, entry)
     downloads = {identity: task for task in db.scalars(select(DownloadTask).where(
         DownloadTask.state.not_in(["archived", "cancelled"]))) for identity in task.details.get("file_ids", [])}
     result = []
@@ -20,10 +27,20 @@ def file_views(db):
         work, library = works.get(media.work_id), libraries.get(media.library_id)
         kind = work.kind if work else library.kind if library else "tv"
         plan, entry = plans.get(media.id, (None, {}))
+        job = jobs.get(plan.id) if plan else None
+        unfinished = entry.get("status") != "completed"
         state, reason = "", ""
         # A complete archive stays out of this queue even if somebody later
         # opens another preview. Failed post-move metadata still needs attention.
-        if media.state == "organized" and not media.error:
+        if job and unfinished and job.state in {"queued", "running"}:
+            state = "running" if job.state == "running" and entry.get("status") == "running" else "queued"
+            reason = "正在整理" if state == "running" else "等待整理"
+        elif job and unfinished and job.state == "failed":
+            state, reason = "failed", entry.get("error") or job.message
+        elif plan and plan.state == "running" and unfinished:
+            state = "running" if entry.get("status") == "running" else "queued"
+            reason = "正在整理" if state == "running" else "等待整理"
+        elif media.state == "organized" and not media.error:
             pass
         elif media.state == "missing":
             state, reason = "missing", "原文件已不存在，请检查挂载目录或重新扫描"
@@ -46,6 +63,8 @@ def file_views(db):
         result.append({**{column.name: getattr(media, column.name) for column in media.__table__.columns},
             "kind": kind, "work_title": work.title if work else Path(media.path).stem,
             "work_poster": work.poster if work else "", "work_year": work.year if work else None,
-            "attention_state": state, "attention_reason": reason, "needs_attention": bool(state),
+            "organization_job": {"id": job.id, "state": job.state} if job and unfinished else None,
+            "attention_state": state, "attention_reason": reason,
+            "needs_attention": bool(state) and not (job and job.kind == "archive" and job.state in {"queued", "running"}),
             "issue": state if state in {"conflict", "failed"} else "", "error": reason or media.error})
     return result

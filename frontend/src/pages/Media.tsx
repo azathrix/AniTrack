@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
   ArrowDownToLine,
   ArrowRight,
@@ -51,8 +51,6 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
   const [params, setParams] = useSearchParams(),
     [status, setStatus] = useState(""),
     [view, setView] = useState("grid"),
-    [selected, setSelected] = useState<string[]>([]),
-    [plan, setPlan] = useState<Row | null>(null),
     { run, busy } = useAction();
   const q = params.get("q") || "",
     libraryId = params.get("library") || "",
@@ -70,7 +68,6 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
   });
   const [libraryPicker, setLibraryPicker] = useState(false);
   const items = works.data || [];
-  useEffect(() => setSelected([]), [q, libraryId, status]);
   function selectLibrary(id: string) {
     const next = new URLSearchParams(params);
     if (id) next.set("library", id);
@@ -83,19 +80,6 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
       "扫描任务已开始，可在右上角查看进度",
     );
     setLibraryPicker(false);
-  }
-  async function preview() {
-    const result = await run(async () => {
-      const files = await api<Row[]>("/files");
-      return post("/organization/preview", {
-        library_id: libraryId || undefined,
-        file_ids: files
-          .filter((f) => selected.includes(f.work_id) && f.state !== "missing"
-            && (!libraryId || f.library_id === libraryId))
-          .map((f) => f.id),
-      });
-    }, "");
-    if (result) setPlan(result);
   }
   return (
     <>
@@ -174,18 +158,6 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
         </div>
       </div>
       {q && <p className="search-caption">搜索「{q}」的结果</p>}
-      {selected.length > 0 && (
-        <div className="selection-bar">
-          <CheckBox
-            label={`已选择 ${selected.length} 部作品`}
-            checked
-            onChange={() => setSelected([])}
-          />
-          <Button size="sm" onClick={preview}>
-            预览整理
-          </Button>
-        </div>
-      )}
       {works.isLoading ? (
         <Loading />
       ) : works.error ? (
@@ -234,19 +206,6 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
               </button>
               <div className="poster-actions"><button onClick={() => play(work)}><Play size={14} />播放</button><button onClick={() => onOpen(work.id)}>详情</button></div>
               </div>
-              <label className="card-select" aria-label={`选择 ${work.title}`}>
-                <input
-                  type="checkbox"
-                  checked={selected.includes(work.id)}
-                  onChange={(e) =>
-                    setSelected(
-                      e.target.checked
-                        ? [...selected, work.id]
-                        : selected.filter((id) => id !== work.id),
-                    )
-                  }
-                />
-              </label>
               <div className="work-caption">
                 <button onClick={() => onOpen(work.id)}>
                   <h3>{work.title}</h3>
@@ -303,9 +262,6 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
           />
         )}
       </Dialog>
-      {plan && (
-        <OrganizationPreview plan={plan} onClose={() => setPlan(null)} />
-      )}
     </>
   );
 }
@@ -1123,61 +1079,52 @@ export function OrganizationPreview({
 }
 
 export function OrganizePage() {
-  const client = useQueryClient();
   const [status, setStatus] = useState("pending"),
     [selection, setSelection] = useState<string[]>([]),
     [matching, setMatching] = useState(false),
     [plan, setPlan] = useState<Row | null>(null),
     [target, setTarget] = useState(""),
-    [history, setHistory] = useState(false),
-    [historyPage, setHistoryPage] = useState(1),
     { run, busy } = useAction();
+  const history = status === "organized";
   const query = useQuery({
       queryKey: ["files", "review", status],
       queryFn: () => api<Row[]>(`/files?review=true&status=${status}`),
-      refetchInterval: 5000,
-    }),
-    plans = useQuery({
-      queryKey: ["organization"],
-      queryFn: () => api<Row[]>("/organization"),
-      refetchInterval: 5000,
-    }),
-    jobs = useQuery({
-      queryKey: ["jobs"],
-      queryFn: () => api<Row[]>("/jobs"),
       refetchInterval: 3000,
+      enabled: !history,
+    }),
+    records = useQuery({
+      queryKey: ["organization", "history"],
+      queryFn: () => api<Row[]>("/organization/history"),
+      refetchInterval: 3000,
+      enabled: history,
     }),
     { data: libraries = [] } = useQuery({
       queryKey: ["libraries"],
       queryFn: () => api<Row[]>("/libraries"),
     });
-  const files = [...(query.data || [])].sort(
+  const currentQuery = history ? records : query;
+  const files = [...(currentQuery.data || [])].sort(
       (a, b) =>
         (a.work_id || a.id).localeCompare(b.work_id || b.id) ||
         a.path.localeCompare(b.path),
     ),
-    selected = files.filter((f) => selection.includes(f.id));
-  const latestJob = jobs.data?.find((job) =>
-    ["organize", "archive"].includes(job.kind),
-  );
+    selectable = files.filter((f) => !["queued", "running"].includes(f.organization_job?.state) && !["queued", "running"].includes(f.attention_state)),
+    selected = selectable.filter((f) => selection.includes(f.id));
   useEffect(() => {
-    const currentFiles = query.data;
+    const currentFiles = currentQuery.data;
     if (currentFiles)
       setSelection((current) => {
         const visible = current.filter((id) =>
-          currentFiles.some((file) => file.id === id),
+          currentFiles.some((file) => file.id === id && !["queued", "running"].includes(file.organization_job?.state)
+            && !["queued", "running"].includes(file.attention_state)),
         );
         return visible.length === current.length ? current : visible;
       });
-  }, [query.data]);
-  useEffect(() => {
-    if (latestJob && ["completed", "failed"].includes(latestJob.state)) {
-      client.invalidateQueries({ queryKey: ["files"] });
-      client.invalidateQueries({ queryKey: ["organization"] });
-      client.invalidateQueries({ queryKey: ["summary"] });
-      client.invalidateQueries({ queryKey: ["works"] });
-    }
-  }, [client, latestJob?.id, latestJob?.state]);
+  }, [currentQuery.data]);
+  async function cleanup(ids: string[]) {
+    const result = await run(() => post("/organization/history/cleanup", { ids }), "已清除记录");
+    if (result) setSelection(current => current.filter(id => !ids.includes(id)));
+  }
   async function preview() {
     const result = await run(
       () =>
@@ -1195,95 +1142,9 @@ export function OrganizePage() {
         title="整理"
         description=""
         actions={
-          <Button variant="outline" onClick={() => setHistory(!history)}>
-            {history ? "返回文件" : "整理记录"}
-          </Button>
+          history && files.length > 0 ? <Button variant="outline" disabled={busy} onClick={() => cleanup(files.map(file => file.id))}>清除全部</Button> : undefined
         }
       />
-      {latestJob && latestJob.state !== "completed" && (
-        <section
-          className="organization-feedback"
-          aria-label="最近整理任务"
-          role="status"
-        >
-          <div>
-            <strong>
-              {latestJob.state === "completed"
-                ? "整理已完成"
-                : latestJob.state === "failed"
-                  ? "整理失败"
-                  : latestJob.state === "queued"
-                    ? "整理任务排队中"
-                    : "正在整理文件…"}
-            </strong>
-            <p>
-              {latestJob.state === "completed"
-                ? ""
-                : latestJob.message}
-            </p>
-            {latestJob.result?.warning && (
-              <p className="form-error">{latestJob.result.warning}</p>
-            )}
-            {["queued", "running"].includes(latestJob.state) && (
-              <progress
-                aria-label="整理进度"
-                max={1}
-                value={latestJob.progress || 0}
-              />
-            )}
-          </div>
-          <div className="setting-actions">
-            {latestJob.state === "completed" && (
-              <Button variant="outline" size="sm" asChild>
-                <Link to="/">查看媒体库</Link>
-              </Button>
-            )}
-            {latestJob.state === "failed" && (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={busy}
-                onClick={() =>
-                  run(
-                    () => post(`/jobs/${latestJob.id}/retry`),
-                    "整理重试已提交",
-                  )
-                }
-              >
-                重试整理
-              </Button>
-            )}
-            <Button variant="ghost" size="sm" onClick={() => setHistory(true)}>
-              查看整理记录
-            </Button>
-          </div>
-        </section>
-      )}
-      {history ? (
-        <div className="panel">
-          {plans.isLoading ? <Loading /> : plans.error ? <ErrorState error={plans.error} retry={() => plans.refetch()} /> : !plans.data?.length ? <Empty title="暂无整理记录" description="" /> : null}
-          {plans.data?.slice((historyPage - 1) * 10, historyPage * 10).map((p) => (
-            <button
-              className="choice-row"
-              key={p.id}
-              onClick={() => setPlan(p)}
-            >
-              <FolderSync size={19} />
-              <div>
-                <strong>{p.entries.length} 个文件</strong>
-                <small>{new Date(p.created_at).toLocaleString("zh-CN")}</small>
-              </div>
-              <Badge state={p.state} />
-            </button>
-          ))}
-          {!!plans.data && plans.data.length > 10 && <nav className="organization-pagination" aria-label="整理记录分页">
-            <Button size="sm" variant="outline" disabled={historyPage === 1} onClick={() => setHistoryPage(historyPage - 1)}>上一页</Button>
-            <span>{historyPage} / {Math.ceil(plans.data.length / 10)}</span>
-            <Button size="sm" variant="outline" disabled={historyPage * 10 >= plans.data.length} onClick={() => setHistoryPage(historyPage + 1)}>下一页</Button>
-          </nav>}
-        </div>
-      ) : (
-        <>
           <div className="section-toolbar">
             <div className="tabs">
               {[
@@ -1294,6 +1155,7 @@ export function OrganizePage() {
                 ["conflict", "冲突"],
                 ["failed", "失败"],
                 ["missing", "文件缺失"],
+                ["organized", "已整理"],
               ].map(([key, label]) => (
                 <button
                   className={status === key ? "active" : ""}
@@ -1308,26 +1170,27 @@ export function OrganizePage() {
               ))}
             </div>
           </div>
-          {query.isLoading ? (
+          {currentQuery.isLoading ? (
             <Loading />
-          ) : query.error ? (
-            <ErrorState error={query.error} />
+          ) : currentQuery.error ? (
+            <ErrorState error={currentQuery.error} retry={() => currentQuery.refetch()} />
           ) : !files.length ? (
-            <Empty title="暂无待处理文件" description="" />
+            <Empty title={history ? "暂无整理记录" : "暂无待处理文件"} description="" />
           ) : (
             <>
               <div className="selection-bar organization-selection">
                 <CheckBox
-                  checked={!!files.length && selection.length === files.length}
+                  checked={!!selectable.length && selection.length === selectable.length}
                   indeterminate={
-                    selection.length > 0 && selection.length < files.length
+                    selection.length > 0 && selection.length < selectable.length
                   }
                   onChange={(v) =>
-                    setSelection(v ? files.map((f) => f.id) : [])
+                    setSelection(v ? selectable.map((f) => f.id) : [])
                   }
-                  label={`已选择 ${selection.length} 个文件`}
+                  label={`已选择 ${selection.length} ${history ? "条记录" : "个文件"}`}
                 />
                 <div className="toolbar-actions">
+                  {history ? <Button size="sm" variant="outline" disabled={!selection.length || busy} onClick={() => cleanup(selection)}>清除所选</Button> : <>
                   <select
                     aria-label="整理目标媒体库"
                     value={target}
@@ -1361,6 +1224,7 @@ export function OrganizePage() {
                     预览整理
                     <ArrowRight size={15} />
                   </Button>
+                  </>}
                 </div>
               </div>
               <OrganizationGroups
@@ -1368,15 +1232,17 @@ export function OrganizePage() {
                 files={files}
                 selection={selection}
                 onSelect={setSelection}
-                onMatch={(ids) => {
+                history={history}
+                busy={busy}
+                onCleanup={history ? cleanup : undefined}
+                onRetry={history ? undefined : (jobId) => run(() => post(`/jobs/${jobId}/retry`), "已提交重试")}
+                onMatch={history ? undefined : (ids) => {
                   setSelection(ids);
                   setMatching(true);
                 }}
               />
             </>
           )}
-        </>
-      )}
       {matching && (
         <MatchDialog files={selected} onClose={() => setMatching(false)} />
       )}{" "}
