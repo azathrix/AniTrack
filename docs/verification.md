@@ -111,3 +111,10 @@
 - 打包后的 EXE 实际监听 `0.0.0.0:8091`，本机及本机局域网 IP 的带令牌健康检查通过；重复启动返回已有窗口。尚未从另一台 NAS 验证防火墙连通性。
 - 对打包后运行的节点执行 `python scripts/upscale_smoke.py`，隔离样例 `data/upscale-smoke/16714971` 实际完成 RTX 4070 SUPER 的 540p → 1080p、音轨 / 字幕保留、HTTP 取回、校验和原子替换，未修改用户媒体库。
 
+## NAS 构建缓存优化（2026-10-10）
+
+- 后端锁定依赖与源码安装拆层并缓存 pip 下载；主服务 FFmpeg 安装层保持不变。解析容器的 Python 依赖、系统依赖和浏览器下载拆层，只安装 headless shell。
+- `python -m pytest scripts/tests/test_nas_scripts.py -q`：6 项通过，覆盖上传、参数保留、部署顺序和失败退出。`git diff --check` 通过。
+- 本机 Playwright 1.63.0 的 `install --dry-run --only-shell chromium` 确认下载列表不含完整 Chromium；这是 Windows 安装清单检查，并非 Linux 容器运行验证。
+- 当前电脑没有 Docker，尚未测量 NAS 实际提速或执行优化后的镜像构建。现有 CI 包含 amd64 / arm64 构建及解析容器实际启动浏览器的检查，本次尚未运行。
+

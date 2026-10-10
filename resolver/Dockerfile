@@ -2,8 +2,9 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp PLAYWRIGHT_BROWSERS_PATH=/opt/browsers
 WORKDIR /app
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt && playwright install --with-deps chromium \
-    && chmod -R a+rX /opt/browsers && useradd -u 1000 app && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/tmp/.cache/pip pip install -r requirements.txt
+RUN playwright install-deps chromium && rm -rf /var/lib/apt/lists/* && useradd -u 1000 app
+RUN playwright install --only-shell chromium && chmod -R a+rX /opt/browsers
 COPY server.py ./
 USER app
 EXPOSE 8090

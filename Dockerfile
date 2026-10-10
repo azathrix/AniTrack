@@ -14,8 +14,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
     && rm -rf /var/lib/apt/lists/* \
     && useradd -u 1000 -m app && mkdir /config /data && chown app:app /config /data
 WORKDIR /app
+COPY backend/requirements.lock ./backend/requirements.lock
+RUN --mount=type=cache,target=/root/.cache/pip pip install -r backend/requirements.lock
 COPY backend/ ./backend/
-RUN pip install --no-cache-dir -r backend/requirements.lock && pip install --no-cache-dir --no-deps ./backend
+RUN --mount=type=cache,target=/root/.cache/pip pip install --no-deps ./backend
 COPY --from=web /build/dist ./web
 USER app
 EXPOSE 8080

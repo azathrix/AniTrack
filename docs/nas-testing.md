@@ -70,6 +70,18 @@ sudo sh scripts/deploy-nas.sh --uid 1026 --gid 100
 
 重新运行 Windows 上传脚本，然后在 NAS 重跑 `sudo sh scripts/deploy-nas.sh`。不传参数时沿用 `.env.nas` 的路径、端口、UID/GID 和解析密钥。构建或目录检查失败不会替换正在运行的服务。
 
+### 构建耗时与缓存
+
+首次构建需要下载 FFmpeg 系统依赖和 Chromium，耗时受 NAS 网络、CPU 和磁盘影响。只要日志仍在下载、解包，就先让当前构建完成；不必为更新构建文件中断它。
+
+后续构建会复用已完成的镜像层。后端依赖已与源码安装分开，修改业务代码不再重装所有 Python 依赖，并使用 BuildKit 缓存 pip 下载。前端依赖原本已独立缓存。不要在正常更新前执行 `docker builder prune`、`docker system prune` 或使用 `--no-cache`，否则会丢失可复用的构建缓存。
+
+解析容器将 Python 依赖、浏览器系统依赖和浏览器下载分成独立步骤。浏览器下载失败后重跑，可以复用前面成功的步骤；只安装当前解析方式使用的 Chromium headless shell，省去完整桌面版 Chromium 下载。参见 [Docker 构建缓存](https://docs.docker.com/build/cache/optimize/) 和 [Playwright headless shell](https://playwright.dev/python/docs/browsers#chromium-headless-shell)。
+
+从旧 Dockerfile 切换到本次优化版本时，Python 依赖和解析容器的新步骤仍需首次构建；主服务 FFmpeg 安装步骤未改，已有缓存仍可复用。缓存需要保留在同一台 NAS、同一个 Docker 构建器中，且依赖、基础镜像和相关构建参数未改变。
+
+如果希望首次部署也省去编译安装，后续可采用预构建镜像，由其他机器或 CI 构建后供 NAS 拉取或导入。当前部署脚本仍在 NAS 本机构建，尚未配置镜像发布仓库。
+
 ```sh
 docker compose --env-file .env.nas -p anitrack ps
 docker compose --env-file .env.nas -p anitrack logs --tail=100 anitrick
