@@ -1,0 +1,15 @@
+.git
+.venv
+**/node_modules
+**/dist
+**/__pycache__
+**/.pytest_cache
+data
+.env
+**/test-results
+**/playwright-report
+.artifacts
+**/*.egg-info
+**/build
+**/.ruff_cache
+**/*.tsbuildinfo

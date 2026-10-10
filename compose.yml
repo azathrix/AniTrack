@@ -1,0 +1,42 @@
+services:
+  anitrick:
+    image: anitrick:local
+    build: .
+    container_name: anitrick
+    restart: unless-stopped
+    init: true
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-Asia/Hong_Kong}
+      ANITRICK_CONFIG_DIR: /config
+      ANITRICK_ALLOWED_ROOTS: /data
+      ANITRICK_RESOLVER_URL: ${RESOLVER_URL:-}
+      ANITRICK_RESOLVER_TOKEN: ${RESOLVER_TOKEN:-}
+      ANITRICK_SECURE_COOKIE: ${SECURE_COOKIE:-false}
+    volumes:
+      - ${CONFIG_PATH:-./data/config}:/config
+      - ${MEDIA_PATH:-./data/media}:/data
+    stop_grace_period: 45s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
+  resolver:
+    profiles: [browser]
+    image: anitrick-resolver:local
+    build: ./resolver
+    restart: unless-stopped
+    init: true
+    environment:
+      RESOLVER_TOKEN: ${RESOLVER_TOKEN:-}
+    shm_size: 256mb
+    mem_limit: 1g
+    pids_limit: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]

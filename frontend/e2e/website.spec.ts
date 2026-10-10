@@ -1,0 +1,76 @@
+import { test, expect } from "@playwright/test";
+import { authenticate } from "./auth";
+
+test("全源搜索、网站追番仅追新集、一次补全与内置自动归档", async ({ page }, info) => {
+  await authenticate(page);
+  const fixture = await (await page.request.post(`/fixtures/website/${info.project.name}`)).json();
+  await page.route("**/api/v1/discover?*", (route) => route.fulfill({ json: [{
+    external_id: "fixture", work_id: fixture.work_id, title: fixture.title, kind: "tv", year: 2026,
+  }] }));
+  await page.goto("/discover");
+  await expect(page.getByRole("button", { name: "热门推荐", exact: true })).toHaveClass("active");
+  await expect(page.getByRole("button", { name: "全源找片", exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("搜索资源", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "放送时间表", exact: true }).click();
+  await expect(page.getByRole("button", { name: "周一", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "热门推荐", exact: true }).click();
+  await page.locator(".work-cover").click();
+  await page.getByRole("dialog").getByRole("button", { name: "补全资源", exact: true }).click();
+  await page.getByLabel("搜索资源", { exact: true }).fill(fixture.title);
+  await page.getByRole("button", { name: "搜索", exact: true }).click();
+  const group = page.locator(".source-section").filter({ has: page.getByRole("heading", { name: fixture.source, exact: true }) });
+  const dialogCount = await page.getByRole("dialog").count();
+  await group.locator(".source-card").click();
+  await expect(page.getByRole("dialog")).toHaveCount(dialogCount);
+  const dialog = page.getByRole("dialog").last();
+  await expect(dialog.getByLabel("关联作品", { exact: true })).toHaveValue(fixture.work_id);
+  await expect(dialog.getByLabel("集数偏移", { exact: true })).toBeVisible();
+  await expect(dialog.locator("summary").filter({ hasText: "集数映射" })).toHaveCount(0);
+  await expect(dialog.getByText("内置视频下载", { exact: false })).toHaveCount(0);
+  await expect(dialog.getByText("第2集", { exact: true })).toBeVisible();
+  await expect(dialog.getByLabel("下载器", { exact: true })).toHaveCount(0);
+  await page.route("**/api/v1/completion/quality", route => route.fulfill({ json: { videos: [{ width: 854, height: 480 }], size: null } }));
+  await dialog.getByRole("button", { name: "画质 / 大小", exact: true }).first().click();
+  await expect(dialog.getByText("854×480 · 大小未知", { exact: true })).toBeVisible();
+  expect((await (await page.request.get("/api/v1/downloads")).json()).filter((t: any) => t.work_id === fixture.work_id)).toHaveLength(0);
+  await dialog.getByRole("button", { name: "追番", exact: true }).click();
+  await expect(dialog.getByRole("button", { name: "已追番", exact: true })).toBeDisabled();
+  let subscriptions = await (await page.request.get("/api/v1/subscriptions")).json();
+  const subscription = subscriptions.find((s: any) => s.work_id === fixture.work_id);
+  expect(subscription).toMatchObject({ baseline: 2, kind: "kazumi", downloader_id: null, schedule_kind: "daily" });
+  expect((await (await page.request.get("/api/v1/downloads")).json()).filter((t: any) => t.work_id === fixture.work_id)).toHaveLength(0);
+  await expect(dialog.getByText("预告或花絮，不自动下载")).toBeVisible();
+  await expect(dialog.getByRole("checkbox", { name: "下载 第1集", exact: true })).toBeChecked();
+  await expect(dialog.getByRole("checkbox", { name: "下载 第2集", exact: true })).toBeChecked();
+  await expect(dialog.getByRole("button", { name: /下载选中的|重新预览映射/ })).toHaveCount(0);
+  await page.screenshot({ path: `test-results/${info.project.name}-website-completion.png`, fullPage: true });
+  await page.route("**/api/v1/completion/submit", (route) => route.fulfill({ status: 503, json: { detail: "测试提交失败，请重试" } }), { times: 1 });
+  await dialog.getByRole("button", { name: "确认", exact: true }).click();
+  await expect(page.getByText("测试提交失败，请重试", { exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(dialogCount);
+  await expect(dialog.getByRole("checkbox", { name: "下载 第1集", exact: true })).toBeChecked();
+  await dialog.getByRole("button", { name: "确认", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect.poll(async () => {
+    const tasks = await (await page.request.get("/api/v1/downloads")).json();
+    return tasks.filter((t: any) => t.work_id === fixture.work_id && t.state === "archived").length;
+  }, { timeout: 25000 }).toBe(2);
+  subscriptions = await (await page.request.get("/api/v1/subscriptions")).json();
+  expect(subscriptions.filter((s: any) => s.work_id === fixture.work_id)).toHaveLength(1);
+  await page.request.post(`/fixtures/site-update/${info.project.name}`);
+  await page.goto("/subscriptions");
+  const card = page.locator(".subscription-card").filter({ hasText: fixture.title });
+  await card.getByRole("button", { name: "立即检查", exact: true }).click();
+  await expect.poll(async () => {
+    const tasks = await (await page.request.get("/api/v1/downloads")).json();
+    return tasks.filter((t: any) => t.work_id === fixture.work_id && t.state === "archived").length;
+  }, { timeout: 25000 }).toBe(3);
+  await page.goto("/downloads");
+  const rows = page.locator(".download-row").filter({ hasText: fixture.title });
+  await expect(rows).toHaveCount(3);
+  await expect(rows.first().getByRole("button", { name: "继续", exact: true })).toHaveCount(0);
+  await rows.first().getByRole("button", { name: "清理任务", exact: true }).click();
+  await expect(rows).toHaveCount(2);
+  expect((await (await page.request.get("/api/v1/downloads?include_cleaned=true")).json()).filter((t: any) => t.work_id === fixture.work_id)).toHaveLength(3);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});

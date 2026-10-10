@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>超分节点 · Anitrick</title><link rel="stylesheet" href="/assets/style.css"><script src="/assets/app.js" defer></script></head>
+<body><main>
+  <header><div><div class="eyebrow">ANITRICK / LOCAL NODE</div><h1>超分节点</h1><p>让这台电脑处理画面，剩下的交给 NAS。</p></div><div class="actions"><span id="state" class="badge">连接中</span><button id="start" class="primary" disabled>启动服务</button><button id="stop" disabled>停止服务</button></div></header>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+  <div id="external-note" class="external-note" hidden>检测到另一个控制台启动的节点，这里正在显示它的任务。请在原控制台按 Ctrl+C 停止，再点击本页的「启动服务」。下面是已保存的连接地址，在本页启动后生效；独立节点的实际监听地址以原控制台为准。</div>
+  <section class="connection"><div><label for="addresses">NAS 连接地址</label><div class="inline"><select id="addresses" aria-label="NAS 连接地址"></select><button id="copy-address">复制地址</button><button id="copy-token">复制令牌</button></div><small>将地址和令牌填入 NAS 的「设置 → AI 超分」。</small></div><div class="connection-right"><span id="readiness">正在检查引擎</span><small id="gpu">正在读取显卡状态…</small></div></section>
+  <section class="work"><div class="section-head"><h2>处理任务 <span id="task-count">0</span></h2><span id="disk" class="muted">读取磁盘空间…</span></div>
+    <div class="metrics"><div><span>当前阶段</span><strong id="phase">等待任务</strong></div><div><span>处理速度</span><strong id="fps">— <em>fps</em></strong></div><div><span>预计剩余</span><strong id="eta">—</strong></div><div><span>编码器</span><strong id="encoder">—</strong></div></div>
+    <div class="table-wrap"><table><thead><tr><th>任务</th><th>目标</th><th>状态与进度</th><th>处理信息</th><th></th></tr></thead><tbody id="tasks"><tr><td colspan="5" class="empty">暂无任务。在 NAS 中选择需要超分的作品或集数。</td></tr></tbody></table></div>
+    <small>速度为本次任务的平均处理帧率，剩余时间不含最终校验与传输。NAS 取回结果后，任务会从此处清理。</small>
+  </section>
+  <details id="settings-panel" open><summary><span>性能与连接设置</span><span id="settings-summary" class="muted">读取设置…</span></summary>
+    <form id="settings-form">
+      <div class="preset-row model-row"><div><label for="model">超分模型</label><select id="model" name="model" aria-describedby="model-hint"><option value="realesr-animevideov3">Real-ESRGAN AnimeVideo-v3 · 速度优先</option><option value="realesrgan-x4plus-anime">Real-ESRGAN Anime 6B · 画质优先</option></select></div><p id="model-hint"></p></div>
+      <div class="preset-row"><div><label for="preset">快速预设</label><select id="preset"><option value="custom">自定义</option><option value="conservative">保守 · 较少资源占用</option><option value="balanced">均衡 · 推荐</option><option value="fast">速度优先 · 更多缓存与并发</option></select></div><p>预设只调整性能参数，保留所选模型。保存前需停止服务，当前视频会在重新启动后从头处理。</p></div>
+      <div class="fields">
+        <label>每批帧数<input name="batch_frames" type="number" min="24" max="384" required><small>24–384。更大可减少引擎启动次数，但增加缓存和首次等待。</small></label>
+        <label>流水线批次数<select name="pipeline_batches"><option value="2">2 · 少占缓存</option><option value="3">3 · 推荐</option><option value="4">4 · 更多预取</option></select><small>限制同时保留的批次，不会展开整集图片。</small></label>
+        <label>GPU 分块大小<select name="tile_size"><option value="0">自动</option><option value="64">64</option><option value="128">128</option><option value="256">256 · 推荐</option><option value="512">512</option></select><small>更大可能更快，也更占显存。显存不足时调小。</small></label>
+        <label>视频编码器<select name="encoder"><option value="auto">自动 · 优先 NVIDIA，失败回退 CPU</option><option value="libx264">CPU · H.264 / x264</option><option value="h264_nvenc">NVIDIA · H.264 / NVENC</option></select><small>自动模式会在任务开始前检测硬件编码能力。</small></label>
+        <label>压缩质量<input name="quality" type="number" min="14" max="30" required><small>14–30，默认 18。越低越清晰、文件越大；不同编码器数值不可直接比较。</small></label>
+        <label>CPU 编码速度<select name="cpu_preset"><option value="veryfast">很快 · veryfast</option><option value="fast">快 · fast</option><option value="medium">中等 · medium</option><option value="slow">慢 · slow</option></select><small>只影响 CPU 编码。更快通常会产生更大的文件。</small></label>
+      </div>
+      <details class="advanced"><summary>高级设置 <span class="muted">线程、GPU 与连接</span></summary><div class="fields">
+        <label>加载线程<input name="load_threads" type="number" min="1" max="8" required></label><label>GPU 处理线程<input name="process_threads" type="number" min="1" max="4" required><small>通常 1–2 就够；并非越多越快。</small></label><label>保存线程<input name="save_threads" type="number" min="1" max="8" required></label>
+        <label>Vulkan GPU 编号<input name="gpu" placeholder="留空自动选择" pattern="[0-9]*"><small>本机引擎日志中 NVIDIA 为 0；其他机器以日志为准。</small></label><label>监听地址<input name="host" required><small>0.0.0.0 允许局域网；127.0.0.1 只限本机。</small></label><label>NAS 节点端口<input name="port" type="number" min="1" max="65535" required><small>默认 8091，与本地控制页面端口不同。</small></label>
+        <label class="wide">Real-ESRGAN 引擎路径<input name="engine" required></label>
+      </div></details>
+      <div class="form-footer"><span id="save-hint" class="muted">设置会保存到本机，下次启动继续使用。</span><button type="submit" id="save" class="primary">保存设置</button></div>
+    </form>
+  </details>
+  <details id="logs-panel"><summary><span>服务日志</span><span class="muted">最近 300 条</span></summary><pre id="logs">暂无日志</pre></details>
+  <footer><span class="dot"></span>本地控制页面 · 关闭网页不影响处理。<strong>在启动控制台按 Ctrl+C，停止全部服务。</strong></footer>
+</main><dialog id="log-dialog"><div class="section-head"><h2>引擎日志</h2><button id="close-log">关闭</button></div><pre id="engine-log"></pre></dialog></body></html>

@@ -1,0 +1,85 @@
+name: Verify
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  application:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: pip install -r backend/requirements.lock -e './backend[test]'
+      - run: python -m ruff check --config backend/pyproject.toml backend/app resolver/server.py
+      - run: python -m pytest backend/tests -q
+      - run: python scripts/export_openapi.py
+      - run: corepack enable && corepack prepare pnpm@11.25.0 --activate
+      - run: pnpm install --frozen-lockfile
+        working-directory: frontend
+      - run: pnpm generate:api && pnpm build
+        working-directory: frontend
+      - run: pnpm exec playwright install --with-deps chromium
+        working-directory: frontend
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Start disposable fixture API
+        run: python scripts/e2e_server.py > /tmp/anitrick-e2e.log 2>&1 &
+      - name: Wait for API
+        run: curl --retry 20 --retry-delay 1 --retry-connrefused --fail http://127.0.0.1:8099/api/health
+      - run: pnpm test:e2e
+        working-directory: frontend
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-results
+          path: frontend/test-results
+          retention-days: 7
+  containers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: anitrick:ci
+          cache-from: type=gha,scope=app-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=app-${{ matrix.arch }}
+      - name: Start main container
+        run: docker run -d --name anitrick-ci -p 127.0.0.1:8080:8080 -v anitrick-config:/config -v anitrick-media:/data anitrick:ci
+      - run: python3 scripts/container_smoke.py
+      - run: docker exec anitrick-ci ffprobe -version
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./resolver
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: anitrick-resolver:ci
+          cache-from: type=gha,scope=resolver-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=resolver-${{ matrix.arch }}
+      - name: Verify optional Chromium can launch
+        run: >-
+          docker run --rm --read-only --tmpfs /tmp:rw,mode=1777 --shm-size=256m
+          --cap-drop=ALL --security-opt=no-new-privileges anitrick-resolver:ci
+          python -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(); page=b.new_page(); page.set_content('<h1>resolver ready</h1>'); assert page.text_content('h1') == 'resolver ready'; b.close(); p.stop()"
+      - name: Container diagnostics
+        if: always()
+        run: docker logs anitrick-ci

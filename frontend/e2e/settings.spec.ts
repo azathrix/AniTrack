@@ -1,0 +1,145 @@
+import { test, expect, type Page } from "@playwright/test";
+import { authenticate } from "./auth";
+
+async function settingsPage(page: Page) {
+  await authenticate(page);
+  await page.goto("/settings");
+}
+
+test("仓库安装、本地文件安装与规则编辑持久化", async ({ page }, info) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await settingsPage(page);
+  await page.getByRole("button", { name: "RSS 与规则源", exact: true }).click();
+  await page.getByRole("button", { name: "规则仓库", exact: true }).click();
+  const catalog = page.getByRole("dialog");
+  const entry = catalog
+    .locator(".catalog-card")
+    .filter({ hasText: "固定规则" });
+  await expect(entry).toBeVisible();
+  await catalog.getByLabel("搜索仓库规则").fill("没有此规则");
+  await expect(
+    catalog.getByText("没有找到匹配的规则，试试其他关键词。"),
+  ).toBeVisible();
+  await catalog.getByLabel("搜索仓库规则").fill("");
+  if (
+    await entry.getByRole("button", { name: "安装", exact: true }).isVisible()
+  ) {
+    await entry.getByRole("button", { name: "安装", exact: true }).click();
+  }
+  await expect(
+    entry.getByRole("button", { name: "已安装", exact: true }),
+  ).toBeDisabled();
+  await page.screenshot({
+    path: `test-results/${info.project.name}-rule-catalog.png`,
+    fullPage: true,
+  });
+  await catalog.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(
+    page.locator(".rule-item").filter({ hasText: "固定规则" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "自定义安装", exact: true }).click();
+  const custom = page.getByRole("dialog");
+  const name = `本地规则-${info.project.name}`;
+  const document = {
+    name,
+    version: "1.0",
+    baseURL: "http://127.0.0.1:8099",
+    searchURL: "/fixtures/search?q=@keyword",
+    searchList: "//article",
+    searchName: "//a",
+    searchResult: "//a",
+    chapterRoads: "//section",
+    chapterResult: "//a",
+  };
+  await custom.getByLabel("选择 JSON 文件", { exact: true }).setInputFiles({
+    name: "local-rule.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(document)),
+  });
+  await expect(custom.getByLabel("规则 JSON", { exact: true })).toContainText(
+    name,
+  );
+  await expect(
+    custom.getByRole("button", { name: "校验并保存" }),
+  ).toBeEnabled();
+  await custom.getByRole("button", { name: "校验并保存" }).click();
+  await expect(custom).not.toBeVisible();
+  const installed = page.locator(".rule-item").filter({ hasText: name });
+  await installed.getByRole("button", { name: "编辑规则" }).click();
+  await page
+    .getByRole("dialog")
+    .getByLabel("规则 JSON", { exact: true })
+    .fill(JSON.stringify({ ...document, name: name + "-修改" }));
+  await page.getByRole("button", { name: "校验并保存" }).click();
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "RSS 与规则源", exact: true }).click();
+  await expect(
+    page.locator(".rule-item").filter({ hasText: name + "-修改" }),
+  ).toHaveCount(1);
+  const saved = await (await page.request.get("/api/v1/rules")).json();
+  expect(saved.filter((rule: any) => rule.name.startsWith(name))).toHaveLength(
+    1,
+  );
+  expect(saved.some((rule: any) => rule.name === "固定规则")).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("删除下载器路径映射并保存后重新打开", async ({ page }, info) => {
+  await settingsPage(page);
+  const root = (await (await page.request.get("/api/v1/paths")).json())
+    .directories[0];
+  const name = `映射测试-${info.project.name}`;
+  const added = await page.request.post("/api/v1/downloaders", {
+    headers: { "X-Anitrick-Request": "1" },
+    data: {
+      name,
+      kind: "aria2",
+      url: "http://127.0.0.1:8099/fixtures",
+      credentials: { token: "fixture-secret" },
+      options: {
+        save_path: "/downloads",
+        archive_policy: "immediate",
+        path_mappings: [
+          { remote: "/downloads", local: root },
+          { remote: "/other", local: root },
+        ],
+      },
+    },
+  });
+  expect(added.ok()).toBe(true);
+  const id = (await added.json()).id;
+  await page.reload();
+  await page.getByRole("button", { name: "下载器", exact: true }).click();
+  const row = page.locator(".downloader-setting").filter({ hasText: name });
+  await row.getByRole("button", { name: "连接与归档设置" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator(".path-mapping-row")).toHaveCount(2);
+  await dialog.getByRole("button", { name: "添加映射", exact: true }).click();
+  await dialog.getByRole("button", { name: "删除第 3 条路径映射" }).click();
+  await dialog.getByRole("button", { name: "删除第 1 条路径映射" }).click();
+  await expect(dialog.getByLabel("下载器看到的目录")).toHaveValue("/other");
+  await page.screenshot({
+    path: `test-results/${info.project.name}-mapping-delete.png`,
+    fullPage: true,
+  });
+  await dialog.getByRole("button", { name: "保存连接" }).click();
+  await expect(dialog).not.toBeVisible();
+  await row.getByRole("button", { name: "连接与归档设置" }).click();
+  await expect(dialog.locator(".path-mapping-row")).toHaveCount(1);
+  await expect(dialog.getByLabel("下载器看到的目录")).toHaveValue("/other");
+  await dialog.getByRole("button", { name: "删除第 1 条路径映射" }).click();
+  await dialog.getByRole("button", { name: "保存连接" }).click();
+  await expect(dialog).not.toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "下载器", exact: true }).click();
+  await row.getByRole("button", { name: "连接与归档设置" }).click();
+  await expect(dialog.locator(".path-mapping-row")).toHaveCount(0);
+  const saved = (
+    await (await page.request.get("/api/v1/downloaders")).json()
+  ).find((d: any) => d.id === id);
+  expect(saved.options.path_mappings).toEqual([]);
+  expect(saved.options.save_path).toBe("/downloads");
+  expect(saved.credentials_configured).toBe(true);
+});

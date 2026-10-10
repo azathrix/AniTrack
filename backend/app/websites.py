@@ -1,0 +1,232 @@
+"""Website episode discovery shared by one-shot completion and scheduled following."""
+import re
+import hashlib
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+
+from .db import get_setting, session, set_setting
+from .media import parse_name
+from .models import DownloadTask, Episode, EpisodeMapping, Library, MediaFile, Rule, Season, Subscription, Work, now
+from .resources import KazumiProvider
+from .schemas import DownloadInput, WebsiteInput
+
+
+def next_due(item, at=None):
+    at = at or datetime.now(timezone.utc)
+    if item.schedule_kind == "daily":
+        local = at.astimezone(ZoneInfo(item.timezone))
+        return (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+    return (at + timedelta(minutes=item.interval_minutes)).isoformat()
+
+
+def advance_schedule(item, at=None):
+    at = at or datetime.now(timezone.utc)
+    if not item.next_check or datetime.fromisoformat(item.next_check) <= at:
+        item.next_check = next_due(item, at)
+
+
+def validate_target(db, data):
+    work, library, rule = db.get(Work, data.work_id), db.get(Library, data.library_id), db.get(Rule, data.rule_id)
+    if not work or not work.confirmed:
+        raise ValueError("请先确认作品身份")
+    if not library or library.kind != work.kind:
+        raise ValueError("请选择类型匹配的媒体库")
+    if not rule or not rule.enabled:
+        raise ValueError("来源不存在或已停用，请重新选择")
+    if not data.source or len(data.source) > 4096:
+        raise ValueError("请选择有效的作品页面")
+    return work, library, rule
+
+
+def mapping_source(data):
+    # Two seasons can reuse episode 1 on the same site. Page-scoped corrections
+    # must not overwrite one another; legacy rule-wide mappings remain fallback.
+    return f"kazumi:{data.rule_id}:{hashlib.sha256(data.source.encode()).hexdigest()[:16]}:{data.season}"
+
+
+async def website_snapshot(data: WebsiteInput):
+    with session() as db:
+        work, _, rule = validate_target(db, data)
+        mapping = {m.source_episode: (m.season, m.episode) for m in db.scalars(select(EpisodeMapping).where(
+            EpisodeMapping.work_id == work.id, EpisodeMapping.source == "kazumi:" + rule.id,
+            EpisodeMapping.season == data.season))}
+        mapping.update({m.source_episode: (m.season, m.episode) for m in db.scalars(select(EpisodeMapping).where(
+            EpisodeMapping.work_id == work.id, EpisodeMapping.source == mapping_source(data)))})
+    roads = await KazumiProvider(rule.document).chapters(data.source)
+    if data.road >= len(roads):
+        raise ValueError("原播放线路不存在，请重新绑定")
+    road = roads[data.road]
+    if data.road_name and data.road_name != road["name"]:
+        raise ValueError("播放线路已变化，请重新绑定")
+    entries, seen = [], set()
+    for index, source in enumerate(road["episodes"]):
+        parsed = parse_name(source["title"])
+        number, reason = parsed.get("episode"), ""
+        if re.search(r"预告|預告|花絮|先导|先導|trailer|teaser|\bPV\b|\bCM\b", source["title"], re.I):
+            reason = "预告或花絮，不自动下载"
+        elif number is None:
+            reason = "集号不明，请修正映射"
+        elif parsed.get("episode_end") not in {None, number}:
+            reason = "合集需手动确认"
+        mapping_key = str(number) if number is not None else "title:" + source["title"]
+        target_season, target_episode = mapping.get(mapping_key, (parsed.get("season", data.season),
+            number + data.episode_offset if number is not None else None))
+        if mapping_key in mapping and reason == "集号不明，请修正映射":
+            reason = ""
+        if mapping_key in data.mappings:
+            target_season, target_episode = data.season, data.mappings[mapping_key]
+            if reason == "集号不明，请修正映射":
+                reason = ""
+        if target_season != data.season or (target_episode is not None and target_episode < 0):
+            reason = reason or "不属于目标季或集号无效"
+        if target_episode in seen:
+            reason = reason or "与另一条目对应同一集"
+        if not reason:
+            seen.add(target_episode)
+        entries.append({"id": str(index), "title": source["title"], "url": source["url"], "source_episode": number,
+            "season": target_season, "episode": target_episode, "state": "unmapped" if reason else "missing", "reason": reason})
+    if not any(e["state"] == "missing" for e in entries):
+        # Completion can still expose unknown titles for manual mapping. Creating
+        # a follower with this snapshot must not silently use a zero baseline.
+        return {"road_name": road["name"], "entries": entries, "unconfirmed": True}
+    return {"road_name": road["name"], "entries": entries}
+
+
+def availability(db, data, entries):
+    files = list(db.scalars(select(MediaFile).where(MediaFile.work_id == data.work_id, MediaFile.state != "missing")))
+    tasks = list(db.scalars(select(DownloadTask).where(DownloadTask.work_id == data.work_id)))
+    result = []
+    for item in entries:
+        item = dict(item)
+        if item["state"] == "missing":
+            n = item["episode"]
+            if any(f.season == data.season and f.episode is not None and f.episode <= n <= (f.episode_end or f.episode) for f in files):
+                item.update(state="collected", reason="已收录")
+            elif existing := next((t for t in tasks if t.season == data.season and t.episode == n), None):
+                item.update(state=existing.state, task_id=existing.id, reason="已有下载记录；失败或取消的任务请在下载页重试")
+        result.append(item)
+    return result
+
+
+def enqueue_website_episode(db, data, item, origin="resource"):
+    from .transfers import enqueue_download
+    work, _, rule = validate_target(db, data)
+    season = db.scalar(select(Season).where(Season.work_id == work.id, Season.number == data.season))
+    if not season:
+        db.add(Season(work_id=work.id, number=data.season, title=f"第 {data.season} 季"))
+    episode = db.scalar(select(Episode).where(Episode.work_id == work.id, Episode.season == data.season, Episode.number == item["episode"]))
+    evidence = {"rule_id": rule.id, "source": data.source, "url": item["url"], "observed_at": now()}
+    if not episode:
+        episode = Episode(work_id=work.id, season=data.season, number=item["episode"], title=item["title"],
+            source_info={"provisional": True, **evidence})
+        db.add(episode)
+    else:
+        episode.source_info = {**episode.source_info, **evidence}
+    source_number = str(item["source_episode"]) if item["source_episode"] is not None else "title:" + item["title"]
+    if source_number in data.mappings:
+        mapping = db.scalar(select(EpisodeMapping).where(EpisodeMapping.work_id == work.id,
+            EpisodeMapping.source == mapping_source(data), EpisodeMapping.source_episode == source_number))
+        if not mapping:
+            mapping = EpisodeMapping(work_id=work.id, source=mapping_source(data), source_episode=source_number)
+            db.add(mapping)
+        mapping.season, mapping.episode = data.season, item["episode"]
+    db.flush()
+    return enqueue_download(db, DownloadInput(origin=origin, work_id=work.id, library_id=data.library_id,
+        season=data.season, episode=item["episode"], title=f"{work.title} · {item['title']}", uri=item["url"],
+        resource_type="page", rule_id=rule.id, builtin=True))
+
+
+def binding_from(data, snapshot):
+    return {**data.model_dump(exclude={"work_id", "library_id", "season"}), "road_name": snapshot["road_name"],
+        "anchors": [{"episode": e["episode"], "url": e["url"]} for e in snapshot["entries"] if e["state"] == "missing"][:3]}
+
+
+async def check_website(identity):
+    with session() as db:
+        item = db.get(Subscription, identity)
+        if not item or not item.enabled:
+            return {"skipped": True}
+        data = WebsiteInput(work_id=item.work_id, library_id=item.library_id, season=item.season, **item.binding)
+        baseline, binding = item.baseline, item.binding
+    snapshot = await website_snapshot(data)
+    if snapshot.get("unconfirmed"):
+        raise ValueError("没有可确认的正片集号，请修正映射后再检查追番")
+    valid = [e for e in snapshot["entries"] if e["state"] == "missing"]
+    if baseline is not None and binding.get("anchors"):
+        current = {e["episode"]: e["url"] for e in valid}
+        if not any(current.get(a["episode"]) == a["url"] for a in binding["anchors"]):
+            raise ValueError("原线路的剧集链接已变化，无法确认线路身份，请重新绑定")
+    added = 0
+    with session() as db:
+        item = db.get(Subscription, identity)
+        if not item or not item.enabled:
+            return {"skipped": True}
+        if baseline is None:
+            item.baseline = max((e["episode"] for e in valid), default=0)
+            item.binding = binding_from(data, snapshot)
+            item.last_result = f"已建立追踪起点：第 {item.baseline} 集；旧集请使用补全本季"
+        else:
+            for entry in availability(db, data, valid):
+                if entry["episode"] > baseline and entry["state"] == "missing":
+                    _, created = enqueue_website_episode(db, data, entry, "subscription")
+                    added += int(created)
+            item.last_result = f"新增 {added} 个下载；只追踪第 {baseline} 集之后的更新"
+        item.last_checked = now()
+        advance_schedule(item)
+        from .airing import season_airing
+        status = season_airing(db, item.work_id, item.season)
+        observed = max((e["episode"] for e in snapshot["entries"] if e.get("episode") is not None), default=0)
+        if status.get("ended") and observed >= status.get("final_episode", 0):
+            set_setting(db, "subscription_completed:" + item.id, {"completed": True})
+            item.enabled = False
+            item.next_check = None
+            item.last_result = f"本季已完结；新增 {added} 个下载"
+    return {"added": added, "baseline_initialized": baseline is None}
+
+
+async def refresh_pending_metadata(work_id):
+    from .media import work_ids
+    from .nfo import write_nfo
+    from .paths import checked_path
+    from .providers import PROVIDERS, force_refresh, metadata_source, save_metadata
+    with session() as db:
+        work = db.get(Work, work_id)
+        if not work:
+            return {"updated": 0}
+        policy = metadata_source(db, work_id)
+        provider = policy.get("provider")
+        identity = work_ids(db, work_id).get(provider)
+        pending = {(e.season, e.number) for e in db.scalars(select(Episode).where(Episode.work_id == work_id))
+                   if e.source_info.get("provisional")}
+    if not identity or provider not in PROVIDERS:
+        return {"updated": 0}
+    token = force_refresh.set(True)
+    try:
+        metadata = await PROVIDERS[provider]().detail(identity, work.kind)
+    finally:
+        force_refresh.reset(token)
+    with session() as db:
+        # A user may have rematched while the upstream request was in flight.
+        if metadata_source(db, work_id).get("provider") != provider or work_ids(db, work_id).get(provider) != identity:
+            return {"updated": 0}
+        save_metadata(db, metadata, work_id, refresh=True, target_season=policy.get("season", 1))
+        from .airing import season_airing
+        from .jobs import enqueue
+        for subscription in db.scalars(select(Subscription).where(Subscription.work_id == work_id, Subscription.kind == "kazumi")):
+            if season_airing(db, work_id, subscription.season).get("ended"):
+                if subscription.enabled:
+                    enqueue(db, "subscription", {"subscription_id": subscription.id})
+        set_setting(db, "metadata_refresh:" + work_id, {**get_setting(db, "metadata_refresh:" + work_id),
+            "updated_at": now(), "error": ""})
+        updated = {(e.season, e.number): e for e in db.scalars(select(Episode).where(Episode.work_id == work_id))
+                   if (e.season, e.number) in pending and not e.source_info.get("provisional")}
+        for media in db.scalars(select(MediaFile).where(MediaFile.work_id == work_id, MediaFile.state == "organized")):
+            episode = updated.get((media.season, media.episode))
+            if not episode or media.episode_end not in {None, media.episode}:
+                continue
+            target = checked_path(media.path, True).with_suffix(".nfo")
+            write_nfo(target, "episodedetails", {"title": episode.title, "season": episode.season,
+                "episode": episode.number, "aired": episode.air_date, "plot": episode.overview}, episode.external_ids)
+    return {"updated": len(updated)}
