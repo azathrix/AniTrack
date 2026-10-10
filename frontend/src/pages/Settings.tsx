@@ -2,9 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import {
-  ArrowRight,
   Check,
-  CheckCircle2,
   Database,
   Download,
   ExternalLink,
@@ -128,42 +126,6 @@ export function SettingsPage() {
         title="设置"
         description=""
       />
-      {params.get("setup") && (
-        <div className="setup-progress">
-          <div className="done">
-            <CheckCircle2 size={19} />
-            <span>账号已创建</span>
-          </div>
-          <ArrowRight size={16} />
-          <button
-            className={libraries.data?.length ? "done" : ""}
-            onClick={() => setSection("libraries")}
-          >
-            <FolderOpen size={19} />
-            连接媒体目录
-          </button>
-          <ArrowRight size={16} />
-          <button
-            className={
-              config.data?.providers?.configured?.includes("tmdb_token")
-                ? "done"
-                : ""
-            }
-            onClick={() => setSection("metadata")}
-          >
-            <Image size={19} />
-            配置元数据
-          </button>
-          <ArrowRight size={16} />
-          <button
-            className={downloaders.data?.length ? "done" : ""}
-            onClick={() => setSection("downloaders")}
-          >
-            <Download size={19} />
-            接入下载器
-          </button>
-        </div>
-      )}
       <div className="settings-layout">
         <nav className="settings-nav">
           {sections.map(([key, label, Icon]) => (

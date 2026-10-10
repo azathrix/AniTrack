@@ -164,7 +164,7 @@ export default function App() {
         initialized={auth.data?.initialized}
         onDone={() => {
           client.invalidateQueries();
-          if (!auth.data.initialized) navigate("/settings?setup=1");
+          if (!auth.data.initialized) navigate("/settings");
         }}
       />
     );

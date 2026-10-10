@@ -2222,31 +2222,6 @@ td.file-title small {
     Consolas,
     monospace;
 }
-.setup-progress {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 19px 22px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  margin-bottom: 26px;
-  color: var(--muted);
-}
-.setup-progress > div,
-.setup-progress > button {
-  display: flex;
-  gap: 9px;
-  align-items: center;
-  font-size: 11px;
-  background: none;
-  border: 0;
-  padding: 0;
-}
-.setup-progress .done {
-  color: #69a58d;
-}
 .system-facts {
   display: grid;
   grid-template-columns: 130px 1fr;
@@ -2634,11 +2609,6 @@ td.file-title small {
   }
   .download-stats em {
     font-size: 8px;
-  }
-  .setup-progress {
-    flex-wrap: wrap;
-    justify-content: flex-start;
-    gap: 13px;
   }
   .matching-layout {
     grid-template-columns: 1fr 1fr;
@@ -3171,22 +3141,6 @@ td.file-title small {
     font-size: 11px;
     grid-template-columns: 100px 1fr;
     gap: 14px;
-  }
-  .setup-progress {
-    padding: 15px;
-    gap: 12px;
-  }
-  .setup-progress > div,
-  .setup-progress > button {
-    font-size: 10px;
-    gap: 6px;
-  }
-  .setup-progress > svg {
-    display: none;
-  }
-  .setup-progress > div,
-  .setup-progress > button {
-    width: calc(50% - 8px);
   }
   .toast {
     left: 50%;
