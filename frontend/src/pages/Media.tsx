@@ -116,38 +116,6 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
           </>
         }
       />
-      <section className="library-banner">
-        <div>
-          <span className="banner-kicker">
-            <span />
-            让收藏，井井有条
-          </span>
-          <h2>
-            把喜欢的故事，
-            <br className="small-only" />
-            好好收起来。
-          </h2>
-          <p>自动整理每一集，留更多时间给下一部好作品。</p>
-          <Link to="/discover">
-            去发现新故事
-            <ArrowRight size={16} />
-          </Link>
-        </div>
-        <div className="banner-visual" aria-hidden="true">
-          <div className="visual-orbit" />
-          <div className="visual-card card-one">
-            <i />
-            <b>01</b>
-            <span>STORIES</span>
-          </div>
-          <div className="visual-card card-two">
-            <i />
-            <b>02</b>
-            <span>TO KEEP</span>
-          </div>
-          <div className="visual-spark">✦</div>
-        </div>
-      </section>
       <div className="section-toolbar">
         <div className="tabs">
           <button className={!kind ? "active" : ""} onClick={() => setKind("")}>
