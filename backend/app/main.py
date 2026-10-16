@@ -37,7 +37,7 @@ from .rss import router as rss_router
 from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, LibraryInput, LoginInput, OrganizationCleanupInput, SubscriptionInput, WebsiteInput, WorkView
 from .security import decrypt, encrypt, hasher, new_session, require_admin
 from .subscriptions import preview_subscription
-from .transfers import enqueue_download
+from .transfers import assert_download_idle, enqueue_download
 from .upscale import router as upscale_router
 
 
@@ -639,6 +639,7 @@ async def cleanup_download(identity: str):
             return {"ok": True}
         if task.state not in {"archived", "failed", "cancelled"} and not (task.state == "completed" and not task.library_id):
             raise ValueError("请先完成下载及归档处理，再清理任务")
+        assert_download_idle(db, identity)
         downloader = db.get(Downloader, task.downloader_id) if task.downloader_id else None
     if downloader and task.remote_id and not task.details.get("detached"):
         async with adapter(downloader) as remote:
@@ -646,6 +647,7 @@ async def cleanup_download(identity: str):
                 await remote.action(task.remote_id, "remove")
     with session() as db:
         task = get(db, DownloadTask, identity)
+        assert_download_idle(db, identity)
         task.cleaned_at = now()
         task.details = {**task.details, "detached": True}
     return {"ok": True}
@@ -682,6 +684,8 @@ def edit_download(identity: str, data: DownloadEditInput):
     from .transfers import validate_download
     with session() as db:
         task = get(db, DownloadTask, identity)
+        if task.cleaned_at:
+            raise ValueError("任务已清理，历史记录只读")
         if task.state not in {"failed", "cancelled"}:
             raise ValueError("只有失败或已取消的下载可以修改设置")
         if task.details.get("file_ids") or task.details.get("local_path"):
@@ -729,6 +733,7 @@ async def download_action(identity: str, data: dict = Body(...)):
         if action == "retry":
             if item.state not in {"failed", "cancelled"}:
                 raise ValueError("只有失败或已取消任务可以重试")
+            assert_download_idle(db, identity)
             from .transfers import reserve_episode
             reserve_episode(db, item)
             item.state, item.error = "queued", ""
@@ -1214,6 +1219,8 @@ def retry_job(identity: str):
         if job.kind == "upscale":
             if job.payload.get("hidden"):
                 raise ValueError("任务已清理，请重新选择文件")
+            from .file_tasks import assert_files_idle
+            assert_files_idle(db, [job.payload["file_id"]], ignore_job=job.id)
             job.payload = {**job.payload, "cancel_requested": False}
         if job.kind == "download":
             from .transfers import reserve_episode
@@ -1222,6 +1229,7 @@ def retry_job(identity: str):
                 raise ValueError("任务已清理，历史记录只读")
             if download.state not in {"failed", "cancelled"}:
                 raise ValueError("该下载已由其他操作恢复，请在下载页面查看")
+            assert_download_idle(db, download.id)
             reserve_episode(db, download)
             download.state, download.error = "queued", ""
         job.state, job.message = "queued", "等待重试"

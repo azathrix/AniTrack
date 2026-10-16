@@ -87,6 +87,12 @@ def reserve_episode(db, task):
         task.episode_key = key
 
 
+def assert_download_idle(db, task_id):
+    if db.scalar(select(Job.id).where(Job.kind == "download", Job.state.in_(["queued", "running"]),
+            Job.payload["task_id"].as_string() == task_id)):
+        raise ValueError("下载任务仍在停止或执行，请稍后重试")
+
+
 async def dispatch_download(task_id, report):
     with session() as db:
         task = db.get(DownloadTask, task_id)

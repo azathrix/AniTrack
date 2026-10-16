@@ -1,5 +1,23 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { authenticate } from "./auth";
+
+async function previewFromDetail(page: Page, title: string) {
+  await page.getByRole("heading", { name: title, exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "更多", exact: true }).click();
+  await page.getByRole("menuitem", { name: "整理", exact: true }).click();
+  const chooser = page.getByRole("dialog", { name: "整理", exact: true });
+  await chooser.getByRole("checkbox", { name: `全选作品 ${title}`, exact: true }).check();
+  await chooser.getByRole("button", { name: "预览", exact: true }).click();
+}
+
+async function returnToOrganize(page: Page) {
+  await page.getByRole("dialog", { name: "确认整理", exact: true })
+    .getByRole("button", { name: "返回修改" }).click();
+  await page.getByRole("dialog", { name: "整理", exact: true })
+    .getByRole("button", { name: "关闭", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "关闭", exact: true }).click();
+  await page.goto("/organize");
+}
 
 test("首次设置、媒体扫描、海报库与整理预览", async ({ page }, info) => {
   const errors: string[] = [];
@@ -58,14 +76,7 @@ test("首次设置、媒体扫描、海报库与整理预览", async ({ page }, 
     page.getByRole("button", { name: "已归档", exact: true }),
   ).toHaveCount(0);
   await page.goto("/");
-  await page
-    .locator(".work-card")
-    .filter({
-      has: page.getByRole("heading", { name: "星河日记", exact: true }),
-    })
-    .getByRole("checkbox")
-    .check();
-  await page.getByRole("button", { name: "预览整理" }).click();
+  await previewFromDetail(page, "星河日记");
   await expect(
     page.getByRole("dialog").getByText("tvshow.nfo", { exact: false }),
   ).toBeVisible();
@@ -73,11 +84,7 @@ test("首次设置、媒体扫描、海报库与整理预览", async ({ page }, 
     path: `test-results/${info.project.name}-organize.png`,
     fullPage: true,
   });
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "返回修改" })
-    .click();
-  await page.goto("/organize");
+  await returnToOrganize(page);
   await page
     .getByRole("checkbox", { name: "全选作品 星河日记", exact: true })
     .check();
@@ -152,17 +159,8 @@ test("电影整理完成后移出待处理，季集无需确认", async ({ page 
   });
   await expect(fileRow).toHaveCount(0);
   await page.goto("/");
-  await page
-    .locator(".work-card")
-    .filter({ has: page.getByRole("heading", { name: title, exact: true }) })
-    .getByRole("checkbox")
-    .check();
-  await page.getByRole("button", { name: "预览整理", exact: true }).click();
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "返回修改" })
-    .click();
-  await page.goto("/organize");
+  await previewFromDetail(page, title);
+  await returnToOrganize(page);
   await expect(fileRow).toBeVisible();
   await expect(fileRow.getByRole("cell", { name: "电影", exact: true })).toBeVisible();
   await fileRow.getByRole("checkbox").check();

@@ -151,18 +151,23 @@ async def check_website(identity):
         data = WebsiteInput(work_id=item.work_id, library_id=item.library_id, season=item.season, **item.binding)
         baseline, binding = item.baseline, item.binding
     snapshot = await website_snapshot(data)
-    if snapshot.get("unconfirmed"):
-        raise ValueError("没有可确认的正片集号，请修正映射后再检查追番")
     valid = [e for e in snapshot["entries"] if e["state"] == "missing"]
-    if baseline is not None and binding.get("anchors"):
-        current = {e["episode"]: e["url"] for e in valid}
-        if not any(current.get(a["episode"]) == a["url"] for a in binding["anchors"]):
-            raise ValueError("原线路的剧集链接已变化，无法确认线路身份，请重新绑定")
     added = 0
     with session() as db:
         item = db.get(Subscription, identity)
         if not item or not item.enabled:
             return {"skipped": True}
+        # The website request can outlive a source, season or library change.
+        # Never submit the old snapshot into the newly configured subscription.
+        if (item.work_id, item.library_id, item.season, item.baseline, item.binding) != (
+                data.work_id, data.library_id, data.season, baseline, binding):
+            return {"skipped": True}
+        if snapshot.get("unconfirmed"):
+            raise ValueError("没有可确认的正片集号，请修正映射后再检查追番")
+        if baseline is not None and binding.get("anchors"):
+            current = {e["episode"]: e["url"] for e in valid}
+            if not any(current.get(a["episode"]) == a["url"] for a in binding["anchors"]):
+                raise ValueError("原线路的剧集链接已变化，无法确认线路身份，请重新绑定")
         if baseline is None:
             item.baseline = max((e["episode"] for e in valid), default=0)
             item.binding = binding_from(data, snapshot)
@@ -177,8 +182,8 @@ async def check_website(identity):
         advance_schedule(item)
         from .airing import season_airing
         status = season_airing(db, item.work_id, item.season)
-        observed = max((e["episode"] for e in snapshot["entries"] if e.get("episode") is not None), default=0)
-        if status.get("ended") and observed >= status.get("final_episode", 0):
+        final_episode = status.get("final_episode")
+        if status.get("ended") and final_episode and any(e["episode"] == final_episode for e in valid):
             set_setting(db, "subscription_completed:" + item.id, {"completed": True})
             item.enabled = False
             item.next_check = None
