@@ -6,7 +6,7 @@ from sqlalchemy import select
 
 from app.db import session
 from app.jobs import run_job
-from app.models import DownloadTask, Downloader, Job
+from app.models import DownloadTask, Downloader, Job, Rule
 from app.resources import resource_key
 from app.security import decrypt, encrypt
 from app.transfers import dispatch_download
@@ -55,6 +55,26 @@ async def test_edit_failed_uploaded_torrent_keeps_identity_and_retries(client):
         task = db.get(DownloadTask, identity)
         assert task.state == "downloading" and task.remote_id == "torrent-hash"
         assert len(list(db.scalars(select(DownloadTask)))) == 1
+
+
+def test_download_details_include_source_and_current_cleanup_state(client):
+    with session() as db:
+        rule = Rule(name="测试来源", document={})
+        db.add(rule)
+        db.flush()
+        task = DownloadTask(title="测试第24集", uri="https://source.test/play/24", resource_key="source-info", state="failed",
+            details={"resource_type": "page", "rule_id": rule.id, "headers_secret": encrypt({"Cookie": "private"}),
+                "source_selection": {"source": "https://source.test/show/1", "road": 1, "road_name": "线路 2", "title": "第24集"}})
+        db.add(task)
+        db.flush()
+        identity = task.id
+    result = client.get(f"/api/v1/downloads/{identity}").json()
+    assert result["source_info"] == {"name": "测试来源", "road": "线路 2", "episode": "第24集",
+        "work_url": "https://source.test/show/1", "url": "https://source.test/play/24", "is_page": True}
+    assert result["can_cleanup"] and "private" not in str(result)
+    with session() as db:
+        db.get(DownloadTask, identity).state = "queued"
+    assert not client.get(f"/api/v1/downloads/{identity}").json()["can_cleanup"]
 
 
 @pytest.mark.parametrize("uri", ["magnet:?xt=urn:btih:" + "a" * 40, "torrent:" + base64.b64encode(TORRENT).decode()])

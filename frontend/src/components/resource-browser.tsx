@@ -7,25 +7,28 @@ import { Badge, CheckBox, Empty, Field, Loading, Poster, useAction } from "./sha
 import { DownloadForm } from "./dialogs";
 import { bytes } from "../lib/utils";
 import { SourceSearch } from "./source-search";
+import { Pagination } from "./pagination";
 
-export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mode = "completion" }: {
-  work?: Row; onClose?: () => void; onSubmitted?: () => void; inline?: boolean; mode?: "completion" | "follow";
+export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mode = "completion", initialSource }: {
+  work?: Row; onClose?: () => void; onSubmitted?: () => void; inline?: boolean; mode?: "completion" | "follow"; initialSource?: Row;
 }) {
   const [q, setQ] = useState(work?.title || ""), [searchId, setSearchId] = useState(""),
     [picked, setPicked] = useState<Row | null>(null), [roads, setRoads] = useState<Row[]>([]),
     [road, setRoad] = useState(0), [target, setTarget] = useState<Row | null>(work || null),
     [library, setLibrary] = useState(work?.library_id || ""), [season, setSeason] = useState(String(work?.metadata_source?.season ?? 1)),
-    [offset, setOffset] = useState("0"), [mappings, setMappings] = useState<Row>({}),
+    [offset, setOffset] = useState(String(initialSource?.episode_offset ?? 0)), [mappings, setMappings] = useState<Row>(initialSource?.mappings || {}),
     [preview, setPreview] = useState<Row | null>(null), [selected, setSelected] = useState<string[]>([]),
     [refresh, setRefresh] = useState(0), [previewError, setPreviewError] = useState(""),
     [metadataQ, setMetadataQ] = useState(""), [metadataProvider, setMetadataProvider] = useState("bangumi"), [candidates, setCandidates] = useState<Row[]>([]),
     [download, setDownload] = useState<Row | null>(null), [followed, setFollowed] = useState(false),
     [quality, setQuality] = useState<Record<string, Row>>({}),
     { run, busy } = useAction();
-  const { data: libraries = [] } = useQuery({ queryKey: ["libraries"], queryFn: () => api<Row[]>("/libraries") });
-  const { data: works = [] } = useQuery({ queryKey: ["works", "binding"], queryFn: () => api<Row[]>("/works") });
-  const { data: defaults } = useQuery({ queryKey: ["subscription-defaults"], queryFn: () => api<Row>("/subscriptions/defaults") });
-  const search = useQuery({ queryKey: ["resource-search", searchId], queryFn: () => api<Row>(`/resources/search/${searchId}`),
+  const [episodePage, setEpisodePage] = useState(1);
+  const movie = target?.kind === "movie";
+  const { data: libraries = [] } = useQuery({ queryKey: ["libraries"], queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }) });
+  const { data: works = [] } = useQuery({ queryKey: ["works", "binding"], queryFn: ({ signal }) => api<Row[]>("/works", { signal }) });
+  const { data: defaults } = useQuery({ queryKey: ["subscription-defaults"], queryFn: ({ signal }) => api<Row>("/subscriptions/defaults", { signal }) });
+  const search = useQuery({ queryKey: ["resource-search", searchId], queryFn: ({ signal }) => api<Row>(`/resources/search/${searchId}`, { signal }),
     enabled: !!searchId, refetchInterval: (query) => ["queued", "running"].includes(query.state.data?.state) ? 1000 : false });
   const groups: Row[] = search.data?.result?.groups || [];
   function submitted() {
@@ -34,23 +37,27 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
   }
   async function find(e: FormEvent) {
     e.preventDefault();
-    const result = await run(() => post("/resources/search", { q }), "");
+    const result = await run(() => post("/resources/search", { q }), "", []);
     if (result) setSearchId(result.id);
   }
   async function choose(group: Row, item: Row) {
-    setPicked({ ...item, group }); setRoads([]); setRoad(0); setPreview(null); setFollowed(false); setMappings({});
+    setPicked({ ...item, group }); setRoads([]); setRoad(0); setPreview(null); setFollowed(false); setMappings(item.mappings || {});
+    setOffset(String(item.episode_offset ?? 0));
     setMetadataQ(item.title); setCandidates([]);
-    if (group.kind === "kazumi") {
-      const result = await run(() => api<Row[]>(`/rules/${group.rule_id}/chapters?source=${encodeURIComponent(item.source)}`), "");
-      if (result) setRoads(result);
+    if (group.kind !== "rss") {
+      const result = await run(() => api<Row[]>(`/rules/${group.rule_id}/chapters?source=${encodeURIComponent(item.source)}`), "", []);
+      if (result) { setRoads(result); setRoad(item.road || 0); }
     }
   }
+  useEffect(() => {
+    if (initialSource) void choose({ rule_id: initialSource.rule_id, name: initialSource.rule_name || "", kind: "website" }, initialSource);
+  }, []);
   const input = () => ({ work_id: target?.id, library_id: library, season: Number(season),
     rule_id: picked?.group.rule_id, source: picked?.source, road, road_name: roads[road]?.name,
     episode_offset: Number(offset), mappings });
   const ready = !!(target?.confirmed && library && season !== "" && roads[road]);
   const inputKey = JSON.stringify(input());
-  const canPreview = ready && picked?.group.kind === "kazumi";
+  const canPreview = ready && picked?.group.kind !== "rss";
   const currentPreview = preview?._input === inputKey ? preview : null;
   async function inspect(entry: Row) {
     if (!currentPreview) return;
@@ -65,17 +72,20 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
   }
   useEffect(() => {
     let active = true;
-    setPreview(null); setSelected([]); setPreviewError("");
+    setPreview(null); setSelected([]); setPreviewError(""); setEpisodePage(1);
     if (!canPreview) return;
     const timer = setTimeout(() => {
       post("/completion/preview", JSON.parse(inputKey)).then((result) => {
         if (!active) return;
         setPreview({ ...result, _input: inputKey });
-        setSelected(result.entries.filter((entry: Row) => entry.state === "missing").map((entry: Row) => entry.id));
+        const available = result.entries.filter((entry: Row) => entry.state === "missing").map((entry: Row) => entry.id);
+        const requested = initialSource?.requested_episode_id;
+        const sameLine = picked?.source === initialSource?.source && road === (initialSource?.road || 0);
+        setSelected(requested && sameLine ? result.entries.filter((entry: Row) => entry.state === "missing" && (entry.source_id === requested || entry.url === requested)).map((entry: Row) => entry.id) : movie ? available.slice(0, 1) : available);
       }).catch((error) => { if (active) setPreviewError(error.message); });
     }, 250);
     return () => { active = false; clearTimeout(timer); };
-  }, [inputKey, canPreview, refresh]);
+  }, [inputKey, canPreview, refresh, movie]);
   async function follow() {
     const { work_id, library_id, season, ...binding } = input();
     const existing = mode === "follow" && work?.subscriptions?.find((s: Row) => s.enabled && s.season === season);
@@ -85,7 +95,7 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
   }
   async function bindWork(candidate: Row) {
     const result = await run(() => post("/metadata/import", { provider: candidate.provider || metadataProvider, external_id: candidate.external_id,
-      kind: "tv", season: Number(season), library_id: library || undefined }), "已匹配");
+      kind: target?.kind || "tv", season: Number(season), library_id: library || undefined }), "已匹配");
     if (result) { setTarget(result); setPreview(null); }
   }
   const bindingUI = <section className="source-binding">
@@ -96,12 +106,12 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
       }}><option value="">新作品 · 在下方匹配</option>{works.map((w) => <option key={w.id} value={w.id}>{w.title}{w.year ? ` (${w.year})` : ""}</option>)}</select></Field>
       <Field label="归档媒体库"><select value={library} onChange={(e) => { setLibrary(e.target.value); setPreview(null); }}>
         <option value="">请选择</option>{libraries.filter((l) => l.kind === (target?.kind || "tv")).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}</select></Field>
-      <Field label="目标季"><input type="number" min="0" value={season} onChange={(e) => { setSeason(e.target.value); setPreview(null); }} /></Field>
-      {picked?.group.kind === "kazumi" && <Field label="集数偏移"><input title="例如第 13 集对应第 1 集，填写 -12" type="number" value={offset} onChange={(e) => { setOffset(e.target.value); setPreview(null); }} /></Field>}
+      {!movie && <Field label="目标季"><input type="number" min="0" value={season} onChange={(e) => { setSeason(e.target.value); setPreview(null); }} /></Field>}
+      {!movie && picked?.group.kind !== "rss" && <Field label="集数偏移"><input title="例如第 13 集对应第 1 集，填写 -12" type="number" value={offset} onChange={(e) => { setOffset(e.target.value); setPreview(null); }} /></Field>}
     </div>
     {!target?.confirmed && <>
       <form className="search-toolbar" onSubmit={async (e) => { e.preventDefault();
-        const result = await run(() => api<Row[]>(`/metadata/search?provider=${metadataProvider}&kind=tv&q=${encodeURIComponent(metadataQ)}`), "");
+        const result = await run(() => api<Row[]>(`/metadata/search?provider=${metadataProvider}&kind=${target?.kind || "tv"}&q=${encodeURIComponent(metadataQ)}`), "", []);
         if (result) setCandidates(result);
       }}><select aria-label="匹配来源" value={metadataProvider} onChange={e => {setMetadataProvider(e.target.value);setCandidates([]);}}><option value="bangumi">Bangumi</option><option value="tmdb">TMDB</option></select><input aria-label="匹配作品名称" placeholder="作品名" value={metadataQ} onChange={(e) => setMetadataQ(e.target.value)} /><Button disabled={busy}>搜索</Button></form>
       <div className="source-card-grid">{candidates.map((c) => <button className="source-card" key={c.external_id} disabled={busy} onClick={() => bindWork(c)}>
@@ -114,10 +124,10 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
       <Button disabled={busy}>搜索</Button></form>
     {search.isFetching && !groups.length && <Loading />}
     {search.error && <div className="form-error">{search.error.message}</div>}
-    {groups.filter(group => mode !== "follow" || group.kind === "kazumi").map((group) => <section className="source-section" key={group.id}>
+    {groups.filter(group => mode !== "follow" || group.kind !== "rss").map((group) => <section className="source-section" key={group.id}>
       <div className="section-title"><h3>{group.name}</h3><span>{group.state === "queued" ? "搜索中…" : `${group.items.length} 个结果`}</span></div>
       {group.state === "failed" && <div className="source-error"><span>{group.error}</span><Button size="sm" variant="outline" disabled={busy || ["queued", "running"].includes(search.data?.state)} onClick={async () => {
-        const result = await run(() => post(`/resources/search/${searchId}/retry`, { source_id: group.id }), ""); if (result) search.refetch();
+        const result = await run(() => post(`/resources/search/${searchId}/retry`, { source_id: group.id }), "", []); if (result) search.refetch();
       }}>重试</Button></div>}
       <div className="source-card-grid">{group.items.map((item: Row, index: number) => <button className="source-card" key={item.id || `${item.source}-${index}`} onClick={() => choose(group, item)}>
         <Poster url={item.poster} title={item.title} /><strong>{item.title}</strong></button>)}</div>
@@ -139,17 +149,18 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
           {!!roads.length && <Field label="播放线路"><select value={road} onChange={(e) => { setRoad(Number(e.target.value)); setPreview(null); }}>
             {roads.map((r, i) => <option value={i} key={i}>{r.name} · {r.episodes.length} 条</option>)}</select></Field>}
           {!busy && !roads.length && <p className="form-error">未取得可用线路，请重试或选择其他来源。</p>}
-          {!ready && roads[road] && <details className="website-episode-list" open><summary>网站剧集 · {roads[road].episodes.length} 条</summary>
-            <div className="episode-chips">{roads[road].episodes.map((entry: Row, index: number) => <span key={index}>{entry.title}</span>)}</div>
+          {!ready && roads[road] && <details className="website-episode-list" open><summary>{movie ? "视频" : "剧集"} · {roads[road].episodes.length} 条</summary>
+            <div className="episode-chips">{roads[road].episodes.slice((episodePage - 1) * 20, episodePage * 20).map((entry: Row, index: number) => <span key={index}>{entry.title}</span>)}</div>
+            <Pagination page={episodePage} total={roads[road].episodes.length} onChange={setEpisodePage} />
           </details>}
           {canPreview && !currentPreview && !previewError && <Loading />}
           {previewError && <div className="form-error">{previewError} <Button variant="outline" onClick={() => setRefresh((value) => value + 1)}>重试加载剧集</Button></div>}
           {currentPreview && <section className="completion-preview">
-            <div className="section-title"><h3>{mode === "follow" ? "剧集" : "选择下载剧集"}</h3>{mode === "completion" && <CheckBox label="全选缺集" checked={selected.length > 0 && selected.length === currentPreview.entries.filter((e: Row) => e.state === "missing").length}
+            <div className="section-title"><h3>{mode === "follow" ? "剧集" : "选择下载"}</h3>{mode === "completion" && !movie && <CheckBox label="全选缺集" checked={selected.length > 0 && selected.length === currentPreview.entries.filter((e: Row) => e.state === "missing").length}
               onChange={() => setSelected(selected.length ? [] : currentPreview.entries.filter((e: Row) => e.state === "missing").map((e: Row) => e.id))} />}</div>
-            <div className="completion-entries">{currentPreview.entries.map((entry: Row) => <div className="completion-entry" key={entry.id}>
-              {mode === "completion" && <input type="checkbox" aria-label={`下载 ${entry.title}`} disabled={entry.state !== "missing"} checked={selected.includes(entry.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, entry.id] : selected.filter((id) => id !== entry.id))} />}
-              <div><strong>{entry.title}</strong><small>{entry.reason || `第 ${entry.season} 季 · 第 ${entry.episode} 集`}</small>
+            <div className="completion-entries paginated">{currentPreview.entries.slice((episodePage - 1) * 20, episodePage * 20).map((entry: Row) => <div className={`completion-entry${movie ? " movie-entry" : ""}`} key={entry.id}>
+              {mode === "completion" && <input type="checkbox" aria-label={`下载 ${entry.title}`} disabled={entry.state !== "missing"} checked={selected.includes(entry.id)} onChange={(e) => setSelected(e.target.checked ? movie ? [entry.id] : [...selected, entry.id] : selected.filter((id) => id !== entry.id))} />}
+              <div><strong>{entry.title}</strong><small>{entry.reason || (movie ? "" : `第 ${entry.season} 季 · 第 ${entry.episode} 集`)}</small>
                 {mode === "completion" && (() => {
                   const info = quality[`${currentPreview.preview_id}:${entry.id}`];
                   return <small className="source-quality">
@@ -159,14 +170,15 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
                 })()}
               </div>
               <Badge state={entry.state}>{entry.state === "missing" ? "可下载" : entry.state === "unmapped" ? "待修正" : undefined}</Badge>
-              <input aria-label={`目标集号 ${entry.title}`} type="number" min="0" defaultValue={entry.episode ?? ""} onChange={(e) => {
+              {!movie && <input aria-label={`目标集号 ${entry.title}`} type="number" min="0" defaultValue={entry.episode ?? ""} onChange={(e) => {
                 const key = entry.source_episode == null ? `title:${entry.title}` : String(entry.source_episode);
                 if (e.target.value !== "") setMappings({ ...mappings, [key]: Number(e.target.value) });
-              }} />
+              }} />}
             </div>)}</div>
+            <Pagination page={episodePage} total={currentPreview.entries.length} onChange={setEpisodePage} />
           </section>}
-          <div className="dialog-footer">{mode === "completion" && <span className="muted">已选 {currentPreview ? selected.length : 0} 集</span>}
-            {!work?.airing?.[String(season)]?.ended && <Button variant="outline" disabled={busy || !ready || followed} onClick={follow}>{followed ? "已追番" : "追番"}</Button>}
+          <div className="dialog-footer source-import-footer">{mode === "completion" && <span className="muted">已选 {currentPreview ? selected.length : 0} {movie ? "项" : "集"}</span>}
+            {!movie && !work?.airing?.[String(season)]?.ended && <Button variant="outline" disabled={busy || !ready || followed} onClick={follow}>{followed ? "已追番" : "追番"}</Button>}
             {mode === "completion" && <Button disabled={busy || !currentPreview || !selected.length} onClick={async () => {
               const result = await run(() => post("/completion/submit", { preview_id: currentPreview!.preview_id, selected_ids: selected }), "已加入下载");
               if (result) submitted();
@@ -182,10 +194,10 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
 export function WebsiteSubscriptionForm({ item, onClose }: { item: Row; onClose: () => void }) {
   const [searching, setSearching] = useState(false);
   const [form, setForm] = useState<Row>({ ...item, binding: { ...item.binding } }), { run, busy } = useAction();
-  const { data: rules = [] } = useQuery({ queryKey: ["rules"], queryFn: () => api<Row[]>("/rules") });
-  const { data: libraries = [] } = useQuery({ queryKey: ["libraries"], queryFn: () => api<Row[]>("/libraries") });
+  const { data: rules = [] } = useQuery({ queryKey: ["rules"], queryFn: ({ signal }) => api<Row[]>("/rules", { signal }) });
+  const { data: libraries = [] } = useQuery({ queryKey: ["libraries"], queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }) });
   const roads = useQuery({ queryKey: ["subscription-roads", form.binding.rule_id, form.binding.source],
-    queryFn: () => api<Row[]>(`/rules/${form.binding.rule_id}/chapters?source=${encodeURIComponent(form.binding.source)}`),
+    queryFn: ({ signal }) => api<Row[]>(`/rules/${form.binding.rule_id}/chapters?source=${encodeURIComponent(form.binding.source)}`, { signal }),
     enabled: !!form.binding.rule_id && !!form.binding.source && (form.binding.rule_id !== item.binding.rule_id || form.binding.source !== item.binding.source) });
   const sourceChanged = form.binding.rule_id !== item.binding.rule_id || form.binding.source !== item.binding.source;
   const bind = (key: string, value: any) => setForm({ ...form, binding: { ...form.binding, ...(["rule_id", "source"].includes(key) ? { road: 0 } : {}), [key]: value, road_name: "" } });

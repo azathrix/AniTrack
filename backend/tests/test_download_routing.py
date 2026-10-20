@@ -120,6 +120,7 @@ async def test_archive_failure_becomes_actionable_and_retry_finishes(client, med
     row = next(row for row in client.get("/api/v1/files?review=true").json() if row["id"] == file_id)
     assert row["attention_state"] == "failed" and "下载器连接失败" in row["attention_reason"]
     assert Path(files[0]["path"]).exists()
+    assert client.post(f"/api/v1/jobs/{job_id}/retry").status_code == 200
     await run_job(job_id)
     with session() as db:
         assert db.get(DownloadTask, identity).state == "archived"

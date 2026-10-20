@@ -80,13 +80,11 @@ def bind_identity(db, work: Work, provider: str, external_id: str):
 
 
 def episode_status(db, work_id: str) -> list[dict]:
-    from .models import DownloadTask
-    files = list(db.scalars(select(MediaFile).where(MediaFile.work_id == work_id, MediaFile.state != "missing")))
-    downloads = list(db.scalars(select(DownloadTask).where(DownloadTask.work_id == work_id)))
+    from .catalog import episode_downloading, episode_presence
     result = []
-    for episode in db.scalars(select(Episode).where(Episode.work_id == work_id).order_by(Episode.season, Episode.number)):
-        present = any(f.season == episode.season and f.episode is not None and f.episode <= episode.number <= (f.episode_end or f.episode) for f in files)
-        active = any(t.season == episode.season and t.episode == episode.number and t.state not in {"failed", "cancelled", "archived"} for t in downloads)
+    query = select(Episode, episode_presence(), episode_downloading()).where(
+        Episode.work_id == work_id).order_by(Episode.season, Episode.number)
+    for episode, present, active in db.execute(query):
         state = "collected" if present else "downloading" if active else "unknown" if not episode.air_date else "unaired" if episode.air_date > date.today().isoformat() else "missing"
         result.append({"id": episode.id, "season": episode.season, "number": episode.number, "title": episode.title,
                        "air_date": episode.air_date, "state": state, "external_ids": episode.external_ids,

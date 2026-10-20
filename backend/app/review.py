@@ -3,7 +3,7 @@ from pathlib import Path
 from threading import Lock
 
 from sqlalchemy import event, inspect, select
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import defer, load_only
 
 from .models import DownloadTask, Job, Library, MediaFile, OrganizationPlan, Work
 from .organization_history import plan_jobs
@@ -72,8 +72,10 @@ def count_pending(db):
     return value
 
 
-def file_views(db, *, count_only=False):
+def file_views(db, *, count_only=False, compact=False):
     works_query, libraries_query, files_query = select(Work), select(Library), select(MediaFile)
+    if compact:
+        files_query = files_query.options(defer(MediaFile.media_info))
     if count_only:
         works_query = works_query.options(load_only(Work.id, Work.kind, Work.confirmed))
         libraries_query = libraries_query.options(load_only(Library.id, Library.kind))
@@ -82,7 +84,7 @@ def file_views(db, *, count_only=False):
     works = {work.id: work for work in db.scalars(works_query)}
     libraries = {library.id: library for library in db.scalars(libraries_query)}
     plans = {}
-    jobs = plan_jobs(db)
+    jobs = plan_jobs(db, summary=True)
     for plan in db.scalars(select(OrganizationPlan).order_by(OrganizationPlan.created_at.desc())):
         for entry in plan.entries:
             current = plans.get(entry["file_id"])
@@ -136,7 +138,7 @@ def file_views(db, *, count_only=False):
         if count_only:
             count += bool(needs_attention)
             continue
-        result.append({**{column.name: getattr(media, column.name) for column in media.__table__.columns},
+        result.append({**{column.name: getattr(media, column.name) for column in media.__table__.columns if not compact or column.name != "media_info"},
             "kind": kind, "work_title": work.title if work else Path(media.path).stem,
             "work_poster": work.poster if work else "", "work_year": work.year if work else None,
             "organization_job": {"id": job.id, "state": job.state} if job and unfinished else None,

@@ -1,7 +1,23 @@
 import { test, expect, type Page } from "@playwright/test";
 import { authenticate } from "./auth";
 
+async function organizationWork(page: Page, title: string) {
+  const record = page.getByRole("region", { name: `作品 ${title}`, exact: true });
+  const pagination = page.getByRole("navigation", { name: "作品分页", exact: true });
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await expect(page.locator(".loading")).toHaveCount(0);
+    if (await record.count()) break;
+    const next = pagination.getByRole("button", { name: "下一页", exact: true });
+    if (!await next.count() || !await next.isEnabled()) break;
+    const previous = await pagination.textContent();
+    await next.click();
+    await expect.poll(() => pagination.textContent()).not.toBe(previous);
+  }
+  return record;
+}
+
 async function previewFromDetail(page: Page, title: string) {
+  await page.goto(`/?q=${encodeURIComponent(title)}`);
   await page.getByRole("heading", { name: title, exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: "更多", exact: true }).click();
   await page.getByRole("menuitem", { name: "整理", exact: true }).click();
@@ -10,13 +26,14 @@ async function previewFromDetail(page: Page, title: string) {
   await chooser.getByRole("button", { name: "预览", exact: true }).click();
 }
 
-async function returnToOrganize(page: Page) {
+async function returnToOrganize(page: Page, title: string) {
   await page.getByRole("dialog", { name: "确认整理", exact: true })
     .getByRole("button", { name: "返回修改" }).click();
   await page.getByRole("dialog", { name: "整理", exact: true })
     .getByRole("button", { name: "关闭", exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: "关闭", exact: true }).click();
   await page.goto("/organize");
+  await organizationWork(page, title);
 }
 
 test("首次设置、媒体扫描、海报库与整理预览", async ({ page }, info) => {
@@ -42,7 +59,7 @@ test("首次设置、媒体扫描、海报库与整理预览", async ({ page }, 
     .filter({ hasText: "测试番剧库" })
     .getByRole("button", { name: "扫描", exact: true })
     .click();
-  await page.goto("/");
+  await page.goto(`/?q=${encodeURIComponent("星河日记")}`);
   await expect(
     page.getByRole("heading", { name: "星河日记", exact: true }),
   ).toBeVisible({ timeout: 25000 });
@@ -84,7 +101,7 @@ test("首次设置、媒体扫描、海报库与整理预览", async ({ page }, 
     path: `test-results/${info.project.name}-organize.png`,
     fullPage: true,
   });
-  await returnToOrganize(page);
+  await returnToOrganize(page, "星河日记");
   await page
     .getByRole("checkbox", { name: "全选作品 星河日记", exact: true })
     .check();
@@ -160,7 +177,7 @@ test("电影整理完成后移出待处理，季集无需确认", async ({ page 
   await expect(fileRow).toHaveCount(0);
   await page.goto("/");
   await previewFromDetail(page, title);
-  await returnToOrganize(page);
+  await returnToOrganize(page, title);
   await expect(fileRow).toBeVisible();
   await expect(fileRow.getByRole("cell", { name: "电影", exact: true })).toBeVisible();
   await fileRow.getByRole("checkbox").check();
@@ -178,7 +195,7 @@ test("电影整理完成后移出待处理，季集无需确认", async ({ page 
     path: `test-results/${info.project.name}-movie-organized.png`,
     fullPage: true,
   });
-  await page.goto("/");
+  await page.goto(`/?q=${encodeURIComponent(title)}`);
   await page.getByRole("heading", { name: title, exact: true }).click();
   await page
     .getByRole("dialog")
@@ -198,7 +215,7 @@ test("电影整理完成后移出待处理，季集无需确认", async ({ page 
   ).toHaveClass("active");
   await expect(fileRow).toHaveCount(0);
   await page.getByRole("button", { name: "已整理", exact: true }).click();
-  const record = page.getByRole("region", { name: `作品 ${title}`, exact: true });
+  const record = await organizationWork(page, title);
   await expect(record.getByText("已整理", { exact: true })).toBeVisible();
   await expect(record.getByRole("button", { name: "清除", exact: true })).toBeVisible();
   await expect(
@@ -295,7 +312,7 @@ test("补全搜索、订阅预览与断连后的重试", async ({ page }, info) 
     path: `test-results/${info.project.name}-subscription.png`,
     fullPage: true,
   });
-  await page.goto("/");
+  await page.goto(`/?q=${encodeURIComponent("星河日记")}`);
   await page.getByRole("heading", { name: "星河日记", exact: true }).click();
   await page
     .getByRole("dialog")

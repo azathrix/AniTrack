@@ -1,9 +1,13 @@
+import base64
+import binascii
 import hashlib
 import html as html_entities
+import json
 import re
-from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import feedparser
+import httpx
 from jsonpath_ng import parse as jsonpath
 from lxml import etree, html
 from sqlalchemy import select
@@ -56,6 +60,15 @@ def validate_rule(rule):
         if not isinstance(rule.get(key), str) or not rule[key].strip():
             raise ValueError(f"规则缺少 {key}")
     http_url(rule["baseURL"])
+    if rule.get("provider") == "maccms":
+        if not isinstance(rule.get("headers", {}), dict) or any(
+            not isinstance(k, str) or not isinstance(v, str) or "\r" in k + v or "\n" in k + v
+            for k, v in rule.get("headers", {}).items()
+        ):
+            raise ValueError("请求头格式无效")
+        return {"json_api": True, "warnings": []}
+    if rule.get("provider", "kazumi") != "kazumi":
+        raise ValueError("不支持的来源类型")
     for section in ["search", "chapter"]:
         mode = rule.get(section + "Mode", "xpath")
         if mode not in {"xpath", "api"}:
@@ -172,6 +185,38 @@ class KazumiProvider:
         return await resolve_media(url, self.headers)
 
 
+def resource_provider(document):
+    if document.get("provider") == "maccms":
+        from .vod import MacCMSProvider
+        return MacCMSProvider(document)
+    return KazumiProvider(document)
+
+
+def player_media_url(text):
+    """Read MacCMS's selected player URL without executing page JavaScript."""
+    for match in re.finditer(r"\b(?:var|let|const)\s+player_\w+\s*=\s*", text):
+        try:
+            player, _ = json.JSONDecoder().raw_decode(text[match.end():])
+            if not isinstance(player, dict) or player.get("flag") != "play":
+                continue
+            url = player.get("url")
+            if not isinstance(url, str) or len(url) > 16384:
+                continue
+            encoding = str(player.get("encrypt", 0))
+            if encoding == "2":
+                url = unquote(base64.b64decode(url, validate=True).decode("utf-8"))
+            elif encoding == "1":
+                url = unquote(url)
+            elif encoding != "0":
+                continue
+            http_url(url)
+            if re.search(r"\.(?:m3u8|mp4|mkv|webm)$", urlsplit(url).path, re.I):
+                return url
+        except (ValueError, UnicodeError, binascii.Error):
+            continue
+    return None
+
+
 async def resolve_media(url, headers=None, depth=0):
     http_url(url)
     headers = headers or {}
@@ -179,6 +224,9 @@ async def resolve_media(url, headers=None, depth=0):
         return {"url": url, "headers": headers, "type": "hls" if ".m3u8" in url.lower() else "http"}
     async with client() as http:
         response = await bounded_request(http, "GET", url, headers=headers, message="播放页超过 8 MB")
+        selected_url = player_media_url(response.text)
+        if selected_url:
+            return await resolve_media(selected_url, {**headers, "Referer": str(response.url)}, depth + 1)
         text = html_entities.unescape(response.text).replace("\\/", "/")
         # A page can contain ad/poster MP4 URLs. Only player source assignments
         # count as evidence; arbitrary media strings are not the selected episode.
@@ -195,10 +243,33 @@ async def resolve_media(url, headers=None, depth=0):
     if not settings().resolver_url:
         raise ValueError("该资源需要网页解析，请启用 Compose browser 配置并设置解析服务地址")
     async with client(internal=True) as http:
-        response = await http.post(settings().resolver_url.rstrip("/") + "/resolve", json={"url": url, "headers": headers},
-            headers={"Authorization": "Bearer " + settings().resolver_token}, timeout=70)
-        response.raise_for_status()
-        return response.json()
+        try:
+            response = await http.post(settings().resolver_url.rstrip("/") + "/resolve", json={"url": url, "headers": headers},
+                headers={"Authorization": "Bearer " + settings().resolver_token}, timeout=70)
+        except httpx.TimeoutException:
+            raise ValueError("网页解析超时，请重试或更换线路") from None
+        except httpx.RequestError:
+            raise ValueError("无法连接网页解析服务，请检查解析容器是否运行") from None
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        if response.is_error:
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+            if response.status_code in {401, 403}:
+                message = "解析服务认证失败，请检查主服务与解析服务的共享密钥"
+            elif response.status_code == 422 and isinstance(detail, list):
+                # Validation details can include the submitted cookies/headers.
+                message = "解析接口不兼容，请同步更新主服务与解析服务"
+            elif isinstance(detail, str) and detail.strip():
+                message = detail.strip()[:500]
+            else:
+                message = f"解析服务异常（HTTP {response.status_code}），请检查解析容器日志"
+            raise ValueError(message)
+        if not isinstance(payload, dict) or not isinstance(payload.get("url"), str):
+            raise ValueError("解析服务没有返回有效的媒体地址")
+        http_url(payload["url"])
+        return payload
 
 
 async def refresh_feed(feed_id):

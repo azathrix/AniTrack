@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from pathlib import Path
 
@@ -6,7 +7,7 @@ from alembic.config import Config
 from sqlalchemy import select
 
 from app import db
-from app.models import WatchProgress
+from app.models import DownloadTask, Job, MediaFile, WatchProgress, Work
 from test_progress_pagination_maintenance import progress
 
 
@@ -109,3 +110,48 @@ def test_registration_recovery_fences_dropped_requests_and_history_cleanup(clien
         json={**data, "client_session": "after-cleanup", "expected_session": snapshot["generation"]}).json()
     assert fresh["accepted"]
     assert save(client, "after-cleanup", fresh["session_id"], 10)
+
+
+def test_task_seasons_page_on_server_and_group_selection_crosses_pages(client, media_fixture):
+    with db.session() as session:
+        work = Work(title="长篇作品", kind="tv")
+        session.add(work)
+        session.flush()
+        work_id = work.id
+        for season, total in [(1, 43), (2, 21)]:
+            for episode in range(total):
+                media = MediaFile(path=f"/media/season-{season}/{episode}.mkv", work_id=work_id,
+                    library_id=media_fixture["library_id"], season=season, episode=episode + 1, size=1, mtime=1, state="matched")
+                session.add(media)
+                session.flush()
+                session.add(DownloadTask(work_id=work_id, season=season, episode=episode + 1,
+                    title=f"集{episode}", uri="https://example.org/video", resource_key=f"{season}-{episode}", state="failed"))
+                session.add(Job(kind="upscale", state="failed", payload={"file_id": media.id, "work_id": work_id,
+                    "path": media.path, "height": 1080}))
+        session.add(DownloadTask(title="未匹配", uri="https://example.org/other", resource_key="unmatched", state="failed"))
+    for endpoint in ["downloads", "upscale/tasks"]:
+        first = client.get(f"/api/v1/{endpoint}?page=1&status=failed").json()
+        group = next(g for g in first["groups"] if g["work_id"] == work_id)
+        assert group["total"] == 64
+        assert len([r for r in first["items"] if r["work_id"] == work_id]) == 40
+        season = next(s for s in group["seasons"] if s["season"] == 1)
+        third = client.get(f"/api/v1/{endpoint}", params={"page": 1, "status": "failed",
+            "season_pages": json.dumps({season["key"]: 999})}).json()
+        rows = [r for r in third["items"] if r["work_id"] == work_id and r["season"] == 1]
+        assert len(rows) == 3
+        assert not {r["id"] for r in rows} & {r["id"] for r in first["items"] if r["season"] == 1}
+        assert next(g for g in third["groups"] if g["work_id"] == work_id)["seasons"][0]["page"] == 3
+        chosen = client.get(f"/api/v1/{endpoint}/selection", params={"work_id": work_id, "season": "1", "status": "failed"}).json()
+        assert len(chosen) == 43
+        assert all(set(row) == {"id", "work_id", "season", "state"} for row in chosen)
+        assert len(client.get(f"/api/v1/{endpoint}/selection", params={"work_id": work_id}).json()) == 64
+        assert client.get(f"/api/v1/{endpoint}/selection", params={"work_id": work_id, "status": "completed"}).json() == []
+        assert client.get(f"/api/v1/{endpoint}?page=1&season_pages=[]").status_code == 400
+        assert client.get(f"/api/v1/{endpoint}?page=1&season_pages=broken").status_code == 400
+    selected = client.get("/api/v1/downloads/selection", params={"work_id": work_id, "season": "1"}).json()
+    results = client.post("/api/v1/downloads/batch", json={"ids": [r["id"] for r in selected], "action": "cleanup"}).json()
+    assert len(results["results"]) == 43 and all(r["ok"] for r in results["results"])
+    after = client.get("/api/v1/downloads?page=1").json()
+    group = next(g for g in after["groups"] if g["work_id"] == work_id)
+    assert group["total"] == 21 and [s["season"] for s in group["seasons"]] == [2]
+    assert len(client.get("/api/v1/downloads/selection?work_id=&season=none").json()) == 1

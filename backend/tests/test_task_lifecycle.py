@@ -56,7 +56,7 @@ def test_cleaned_download_settings_are_readonly(client):
 def create_follow(client, data):
     body = {"kind": "kazumi", "work_id": data["work_id"], "library_id": data["library_id"], "season": 1,
             "binding": {k: v for k, v in data.items() if k not in {"work_id", "library_id", "season"}}}
-    with patch("app.websites.KazumiProvider.chapters", new=AsyncMock(return_value=chapters(1, 2))):
+    with patch("app.resources.KazumiProvider.chapters", new=AsyncMock(return_value=chapters(1, 2))):
         response = client.post("/api/v1/subscriptions", json=body)
         assert response.status_code == 200, response.text
         return response.json()
@@ -74,7 +74,7 @@ async def test_follow_ignores_old_snapshot_after_source_changes(client, media_fi
             item.last_result = "已更换来源"
         return chapters(1, 2, 3)
 
-    with patch("app.websites.KazumiProvider.chapters", new=change_during_request):
+    with patch("app.resources.KazumiProvider.chapters", new=change_during_request):
         assert (await check_website(follow["id"])).get("skipped")
     with session() as db:
         assert not db.scalar(select(DownloadTask))
@@ -88,7 +88,7 @@ async def test_preview_of_final_episode_does_not_finish_follow(client, media_fix
         set_setting(db, "airing:" + data["work_id"], {"1": {"ended": True, "final_episode": 3}})
     snapshot = chapters(1, 2)
     snapshot[0]["episodes"].append({"title": "第3集预告", "url": "https://site.test/pv/3"})
-    with patch("app.websites.KazumiProvider.chapters", new=AsyncMock(return_value=snapshot)):
+    with patch("app.resources.KazumiProvider.chapters", new=AsyncMock(return_value=snapshot)):
         await check_website(follow["id"])
     with session() as db:
         assert db.get(Subscription, follow["id"]).enabled

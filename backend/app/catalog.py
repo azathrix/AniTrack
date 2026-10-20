@@ -12,11 +12,14 @@ def episode_presence():
         func.coalesce(func.nullif(MediaFile.episode_end, 0), MediaFile.episode) >= Episode.number).exists()
 
 
-def missing_episode():
-    active = select(DownloadTask.id).where(DownloadTask.work_id == Episode.work_id,
+def episode_downloading():
+    return select(DownloadTask.id).where(DownloadTask.work_id == Episode.work_id,
         DownloadTask.season == Episode.season, DownloadTask.episode == Episode.number,
         DownloadTask.state.not_in(["failed", "cancelled", "archived"])).exists()
-    return and_(~episode_presence(), ~active, Episode.air_date.is_not(None), Episode.air_date != "",
+
+
+def missing_episode():
+    return and_(~episode_presence(), ~episode_downloading(), Episode.air_date.is_not(None), Episode.air_date != "",
         Episode.air_date <= date.today().isoformat())
 
 

@@ -69,26 +69,26 @@ export function SettingsPage() {
     [naming, setNaming] = useState<Row>({}),
     [network, setNetwork] = useState<Row>({}),
     [storage, setStorage] = useState<Row>({}),
-    { run, busy } = useAction();
+    { run, busy } = useAction(["settings", "libraries", "downloaders", "feeds", "rules", "summary", "subscription-defaults", "cinema-recommendations", "rules-catalog"]);
   const config = useQuery({
       queryKey: ["settings"],
-      queryFn: () => api<Row>("/settings"),
+      queryFn: ({ signal }) => api<Row>("/settings", { signal }),
     }),
     libraries = useQuery({
       queryKey: ["libraries"],
-      queryFn: () => api<Row[]>("/libraries"),
+      queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }),
     }),
     downloaders = useQuery({
       queryKey: ["downloaders"],
-      queryFn: () => api<Row[]>("/downloaders"),
+      queryFn: ({ signal }) => api<Row[]>("/downloaders", { signal }),
     }),
     feeds = useQuery({
       queryKey: ["feeds"],
-      queryFn: () => api<Row[]>("/feeds"),
+      queryFn: ({ signal }) => api<Row[]>("/feeds", { signal }),
     }),
     rules = useQuery({
       queryKey: ["rules"],
-      queryFn: () => api<Row[]>("/rules"),
+      queryFn: ({ signal }) => api<Row[]>("/rules", { signal }),
     });
   useEffect(() => {
     if (config.data) {

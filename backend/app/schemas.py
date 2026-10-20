@@ -71,6 +71,19 @@ class WebsiteInput(BaseModel):
     mappings: dict[str, int] = Field(default_factory=dict)
 
 
+class SourceCollectInput(BaseModel):
+    rule_id: str
+    source: str = Field(min_length=1, max_length=4096)
+    work_id: str | None = None
+    library_id: str
+    kind: Literal["tv", "movie"]
+    season: int = Field(default=1, ge=0, le=999)
+    provider: Literal["tmdb", "bangumi"] = "tmdb"
+    external_id: str = ""
+    road: int = Field(default=0, ge=0)
+
+
+
 class DownloadEditInput(BaseModel):
     preview_id: str | None = None
     selected_ids: list[int] | None = None

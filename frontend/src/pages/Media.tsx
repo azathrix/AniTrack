@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useSearchParams } from "react-router-dom";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDownToLine,
+  ArrowLeft,
   ArrowRight,
   BellPlus,
   CalendarDays,
   Check,
   ChevronRight,
+  Clapperboard,
   Compass,
   FolderOpen,
   FolderSync,
@@ -20,7 +22,7 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
-import { api, post, put, type Row, type Work, type LibraryPageResult } from "../api";
+import { api, post, put, pageItems, workPagination, type WorkPage, type Row, type Work, type LibraryPageResult } from "../api";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { ActionMenu } from "../components/ui/action-menu";
@@ -43,6 +45,9 @@ import { WebsiteSubscriptionForm } from "../components/resource-browser";
 import { bytes } from "../lib/utils";
 import { OrganizationGroups } from "../components/organization-groups";
 import { Pagination } from "../components/pagination";
+import { CinemaPanel } from "./Cinema";
+import { DiscoveryCard } from "../components/discovery-card";
+import { saveDiscoveryState, useDiscoveryScroll } from "../lib/discovery-state";
 
 import { usePlaybackNavigation } from "../lib/playback";
 
@@ -57,15 +62,15 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
     page = Math.max(1, Math.min(1000000, Math.floor(Number(params.get("page")) || 1))),
     works = useQuery({
       queryKey: ["works", "page", q, libraryId, status, page],
-      queryFn: () =>
+      queryFn: ({ signal }) =>
         api<LibraryPageResult | Work[]>(
-          `/works?q=${encodeURIComponent(q)}&library_id=${encodeURIComponent(libraryId)}&status=${status}&page=${page}`,
+          `/works?q=${encodeURIComponent(q)}&library_id=${encodeURIComponent(libraryId)}&status=${status}&page=${page}`, { signal },
         ),
       refetchInterval: query => query.state.data && !Array.isArray(query.state.data) && query.state.data.updating ? 3000 : 60000,
     });
   const { data: libraries = [] } = useQuery({
     queryKey: ["libraries"],
-    queryFn: () => api<Row[]>("/libraries"),
+    queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }),
   });
   const [libraryPicker, setLibraryPicker] = useState(false);
   const pagination = works.data && !Array.isArray(works.data) ? works.data : undefined;
@@ -289,8 +294,8 @@ export function WorkDetail({
   const play = usePlaybackNavigation();
   const query = useQuery({
       queryKey: ["work", id],
-      queryFn: () => api<Row>(`/works/${id}`),
-      refetchInterval: 10000,
+      queryFn: ({ signal }) => api<Row>(`/works/${id}?compact=true`, { signal }),
+      refetchInterval: query => (query.state.data?.updating || query.state.data?.episodes?.some((e: Row) => e.state === "downloading")) ? 5000 : 60000,
     }),
     work = query.data;
   const [tab, setTab] = useState("episodes"),
@@ -299,6 +304,7 @@ export function WorkDetail({
     [upscale, setUpscale] = useState(false),
     [organize, setOrganize] = useState(false),
     [filePage, setFilePage] = useState(1),
+    [episodePage, setEpisodePage] = useState(1),
     [resources, setResources] = useState(false),
     [follow, setFollow] = useState(false),
     [followSettings, setFollowSettings] = useState<Row | null>(null),
@@ -316,6 +322,8 @@ export function WorkDetail({
       ...new Set<number>(work.episodes.map((e: Row) => e.season)),
     ].sort((a, b) => a - b),
     currentSeason = season ?? seasons.find((s) => s > 0) ?? 1;
+  const seasonEpisodes = work.episodes.filter((e: Row) => e.season === currentSeason);
+  const currentEpisodePage = Math.min(episodePage, Math.max(1, Math.ceil(seasonEpisodes.length / 40)));
   const following = work.subscriptions?.find((s: Row) => s.kind === "kazumi" && s.season === currentSeason && s.enabled);
   async function toggleFollow() {
     if (following) { const result = await run(() => post(`/subscriptions/${following.id}/cancel`), "已取消追番"); if (result) setTab("episodes"); return; }
@@ -354,7 +362,7 @@ export function WorkDetail({
                 <ArrowDownToLine size={16} />
                 补全资源
               </Button>
-              {!work.airing?.[String(currentSeason)]?.ended && <Button
+              {work.kind !== "movie" && !work.airing?.[String(currentSeason)]?.ended && <Button
                 variant="outline"
                 onClick={toggleFollow}
                 disabled={!work.confirmed || busy}
@@ -400,7 +408,7 @@ export function WorkDetail({
                   <button
                     key={s}
                     className={currentSeason === s ? "active" : ""}
-                    onClick={() => setSeason(s)}
+                    onClick={() => { setSeason(s); setEpisodePage(1); }}
                   >
                     {s === 0 ? "特别篇" : `第 ${s} 季`}
                   </button>
@@ -415,9 +423,7 @@ export function WorkDetail({
             </div>
             {work.episodes.length ? (
               <div className="episode-grid">
-                {work.episodes
-                  .filter((e: Row) => e.season === currentSeason)
-                  .map((e: Row) => (
+                {seasonEpisodes.slice((currentEpisodePage - 1) * 40, currentEpisodePage * 40).map((e: Row) => (
                     <button
                       key={e.id}
                       className={`episode episode-${e.state}`}
@@ -447,6 +453,7 @@ export function WorkDetail({
             )}
           </>
         )}
+        {tab === "episodes" && <Pagination page={currentEpisodePage} total={seasonEpisodes.length} size={40} onChange={setEpisodePage} />}
         {tab === "files" && (
           <div className="table-wrap">
             <table>
@@ -603,7 +610,8 @@ export function WorkDetail({
         />
       )}{" "}
       {resources && (
-        <ResourceBrowser work={work} onClose={() => setResources(false)} onSubmitted={onClose} />
+        <ResourceBrowser work={{ ...work, metadata_source: { ...work.metadata_source, season: currentSeason } }}
+          initialSource={work.website_bindings?.[String(currentSeason)]} onClose={() => setResources(false)} onSubmitted={onClose} />
       )}{" "}
       {follow && (
         <ResourceBrowser work={{ ...work, metadata_source: { ...work.metadata_source, season: currentSeason } }} mode="follow" onClose={() => setFollow(false)} />
@@ -674,44 +682,58 @@ export function WorkDetail({
 
 export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
   const play = usePlaybackNavigation();
+  const client = useQueryClient();
+  const location = useLocation(), navigate = useNavigate(), searchPage = location.pathname === "/discover/search";
   const loadMore = useRef<HTMLDivElement>(null);
-  const [mode, setMode] = useState("trending"),
-    [q, setQ] = useState(""),
-    [search, setSearch] = useState(""),
-    [day, setDay] = useState(() => new Date().getDay() || 7),
-    [tag, setTag] = useState(""),
+  const [params, setParams] = useSearchParams();
+  const mode = params.get("tab") === "cinema" ? "cinema" : params.get("tab") === "calendar" ? "calendar" : "trending";
+  function setMode(nextMode: string) {
+    const next = new URLSearchParams(params);
+    if (nextMode === "trending") next.delete("tab");
+    else next.set("tab", nextMode);
+    setParams(next);
+  }
+  const search = searchPage ? params.get("q") || "" : "";
+  const day = params.has("day") ? Number(params.get("day")) : new Date().getDay() || 7, tag = params.get("tag") || "";
+  function setFilter(key: string, value: string) { const next = new URLSearchParams(params); next.set(key, value); setParams(next, { replace: true }); }
+  const [q, setQ] = useState(search),
     [selected, setSelected] = useState<Row | null>(null),
     { run, busy } = useAction();
+  useEffect(() => setQ(search), [search, mode]);
   const query = useInfiniteQuery({
     queryKey: ["discover", mode, search, day, tag],
+    enabled: mode !== "cinema",
     initialPageParam: 0,
     getNextPageParam: (last: Row[], pages: Row[][]) => {
       if ((mode === "calendar" && !search) || !last.length) return undefined;
       const previous = new Set(pages.slice(0, -1).flat().map(item => item.external_id));
       return last.some(item => !previous.has(item.external_id)) ? pages.reduce((sum, items) => sum + items.length, 0) : undefined;
     },
-    queryFn: ({ pageParam }) =>
+    queryFn: ({ pageParam, signal }) =>
       api<Row[]>(
-        `/discover?mode=${mode}&q=${encodeURIComponent(search)}&day=${day}&tag=${encodeURIComponent(mode === "trending" ? tag : "")}&offset=${pageParam}`,
+        `/discover?mode=${mode}&q=${encodeURIComponent(search)}&day=${day}&tag=${encodeURIComponent(mode === "trending" ? tag : "")}&offset=${pageParam}`, { signal },
       ),
     staleTime: 300000,
+    gcTime: 30 * 60 * 1000,
+    refetchOnMount: false,
   });
+  useDiscoveryScroll(location.pathname + location.search, mode !== "cinema" && !!query.data);
   const discoveries = [...new Map((query.data?.pages.flat() || []).map(item => [item.external_id, item])).values()];
   useEffect(() => {
     const target = loadMore.current;
-    if (!target || !query.hasNextPage || query.isFetching || query.isFetchNextPageError || selected) return;
+    if (mode === "cinema" || !target || !query.hasNextPage || query.isFetching || query.isFetchNextPageError || selected) return;
     const observer = new IntersectionObserver(([entry]) => {
       if (entry.isIntersecting) void query.fetchNextPage({ cancelRefetch: false });
     }, { rootMargin: "200px 0px" });
     observer.observe(target);
     return () => observer.disconnect();
-  }, [query.data, query.hasNextPage, query.isFetching, query.isFetchNextPageError, query.fetchNextPage, selected]);
+  }, [mode, query.data, query.hasNextPage, query.isFetching, query.isFetchNextPageError, query.fetchNextPage, selected]);
   async function collect() {
     if (!selected) return;
     const work = await run(
       () =>
         post("/metadata/import", {
-          provider: "bangumi",
+          provider: selected.provider || "bangumi",
           external_id: selected.external_id,
           kind: selected.kind || "tv",
         }),
@@ -725,42 +747,53 @@ export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
   return (
     <>
       <PageHead
-        title="发现"
+        title={searchPage ? "搜索" : "发现"}
         description=""
       />
       <div className="section-toolbar">
-        <div className="tabs">
+        {searchPage ? <Button variant="ghost" onClick={() => location.state?.returnTo ? navigate(-1) : navigate(mode === "cinema" ? "/discover?tab=cinema" : "/discover")}><ArrowLeft size={17} />返回</Button> : <div className="tabs">
           <button
             className={mode === "trending" ? "active" : ""}
             onClick={() => {
               setMode("trending");
-              setSearch("");
             }}
           >
             <Sparkles size={16} />
             热门推荐
           </button>
+          <button className={mode === "cinema" ? "active" : ""} onClick={() => setMode("cinema")}>
+            <Clapperboard size={16} />
+            影视
+          </button>
           <button
             className={mode === "calendar" ? "active" : ""}
             onClick={() => {
               setMode("calendar");
-              setSearch("");
             }}
           >
             <CalendarDays size={16} />
             放送时间表
           </button>
-        </div>
+        </div>}
         <form
           className="inline-search"
           onSubmit={(e) => {
             e.preventDefault();
-            setSearch(q);
+            if (!q.trim()) return;
+            if (mode === "cinema") {
+              saveDiscoveryState(`job:vod:${q.trim()}`, null);
+              saveDiscoveryState(`pages:vod:${q.trim()}`, {});
+              void client.resetQueries({ queryKey: ["source-search-job", "vod", q.trim()], exact: true });
+            } else void client.resetQueries({ queryKey: ["discover", "trending", q.trim()] });
+            navigate(`/discover/search?${new URLSearchParams({ tab: mode === "cinema" ? "cinema" : "trending", q: q.trim() })}`, { state: { returnTo: searchPage ? location.state?.returnTo : location.pathname + location.search } });
           }}
         >
           <Search size={17} />
           <input
-            placeholder="发现一部番剧…"
+            aria-label="搜索来源"
+            placeholder={mode === "cinema" ? "电影、剧集名称" : "发现一部番剧…"}
+            required
+            maxLength={200}
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
@@ -769,15 +802,16 @@ export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
           </Button>
         </form>
       </div>
-      {mode === "trending" && <div className="discovery-categories"><div className="weekday-tabs">{["", "恋爱", "奇幻", "战斗", "日常", "搞笑", "科幻", "悬疑", "冒险", "运动", "音乐", "治愈"].map(value => <button key={value} className={tag === value ? "active" : ""} onClick={() => setTag(value)}>{value || "全部"}</button>)}</div></div>}
-      {mode === "calendar" && !search && (
+      {mode === "cinema" ? <CinemaPanel onOpen={onOpen} onCollect={setSelected} search={searchPage ? search : undefined} /> : <>
+      {mode === "trending" && !searchPage && <div className="discovery-categories"><div className="weekday-tabs">{["", "恋爱", "奇幻", "战斗", "日常", "搞笑", "科幻", "悬疑", "冒险", "运动", "音乐", "治愈"].map(value => <button key={value} className={tag === value ? "active" : ""} onClick={() => setFilter("tag", value)}>{value || "全部"}</button>)}</div></div>}
+      {mode === "calendar" && !searchPage && (
         <div className="weekday-tabs">
           {["整周", "周一", "周二", "周三", "周四", "周五", "周六", "周日"].map(
             (name, i) => (
               <button
                 className={day === i ? "active" : ""}
                 key={i}
-                onClick={() => setDay(i)}
+                onClick={() => setFilter("day", String(i))}
               >
                 {name}
               </button>
@@ -798,40 +832,14 @@ export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
       ) : (
         <div className="poster-grid discovery-grid">
           {discoveries.map((item: Row) => (
-            <article key={item.external_id} className="work-card">
-              <div className="poster-actions-wrap">
-              <button
-                className="work-cover"
-                onClick={() =>
-                  item.work_id ? onOpen(item.work_id) : setSelected(item)
-                }
-              >
-                <Poster title={item.title} url={item.poster} />
-                {item.rating > 0 && (
-                  <span className="rating">★ {item.rating.toFixed(1)}</span>
-                )}
-                {item.work_id && (
-                  <span className="cover-label">已加入媒体库</span>
-                )}
-              </button>
-              <div className="poster-actions"><button onClick={() => play(item)}><Play size={14} />播放</button><button onClick={() => item.work_id ? onOpen(item.work_id) : setSelected(item)}>{item.work_id ? "详情" : "录入"}</button></div>
-              </div>
-              <div className="work-caption">
-                <button onClick={() => item.work_id ? onOpen(item.work_id) : setSelected(item)}>
-                  <h3>{item.title}</h3>
-                </button>
-                <p>
-                  {item.year || "年份未知"}
-                  <span>·</span>Bangumi
-                </p>
-              </div>
-            </article>
+            <DiscoveryCard key={item.external_id} item={item} onPlay={() => play(item)} onOpen={() => item.work_id ? onOpen(item.work_id) : setSelected(item)} />
           ))}
         </div>
       )}
       {query.hasNextPage && <div ref={loadMore} className="discovery-load-more">
         {query.isFetchingNextPage ? <span role="status">加载中…</span> : query.isFetchNextPageError && <><span>加载失败</span><Button variant="outline" onClick={() => query.fetchNextPage({ cancelRefetch: false })}>重试</Button></>}
       </div>}
+      </>}
       <Dialog
         title="发现作品"
         open={!!selected}
@@ -865,7 +873,7 @@ export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
             <div className="dialog-footer">
               <Button disabled={busy} onClick={collect}>
                 <Plus size={16} />
-                加入作品库
+                {busy ? "正在录入…" : "加入作品库"}
               </Button>
             </div>
           </>
@@ -880,7 +888,7 @@ function WorkOrganization({ work, onClose }: { work: Row; onClose: () => void })
   const [library, setLibrary] = useState(work.library_id || "");
   const [plan, setPlan] = useState<Row | null>(null);
   const { run, busy } = useAction();
-  const { data: libraries = [] } = useQuery({ queryKey: ["libraries"], queryFn: () => api<Row[]>("/libraries") });
+  const { data: libraries = [] } = useQuery({ queryKey: ["libraries"], queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }) });
   if (plan) return <OrganizationPreview plan={plan} onClose={onClose} onBack={() => setPlan(null)} />;
   return <Dialog title="整理" open onClose={onClose} wide>
     <Field label="媒体库"><select value={library} onChange={e => setLibrary(e.target.value)}><option value="">选择媒体库</option>{libraries.filter(l => l.kind === work.kind).map(l => <option key={l.id} value={l.id}>{l.name}</option>)}</select></Field>
@@ -908,7 +916,7 @@ export function OrganizationPreview({
     [previewError, setPreviewError] = useState("");
   const { data: config } = useQuery({
     queryKey: ["settings"],
-    queryFn: () => api<Row>("/settings"),
+    queryFn: ({ signal }) => api<Row>("/settings", { signal }),
   });
   useEffect(() => {
     if (!templates) return;
@@ -1090,6 +1098,8 @@ export function OrganizationPreview({
 }
 
 export function OrganizePage() {
+  const [page, setPage] = useState(1);
+  const selectionRows = useRef(new Map<string, Row>());
   const [status, setStatus] = useState("pending"),
     [selection, setSelection] = useState<string[]>([]),
     [matching, setMatching] = useState(false),
@@ -1098,43 +1108,48 @@ export function OrganizePage() {
     { run, busy } = useAction();
   const history = status === "organized";
   const query = useQuery({
-      queryKey: ["files", "review", status],
-      queryFn: () => api<Row[]>(`/files?review=true&status=${status}`),
-      refetchInterval: 3000,
+      queryKey: ["files", "review", status, page],
+      queryFn: ({ signal }) => api<WorkPage | Row[]>(`/files?review=true&status=${status}&page=${page}`, { signal }),
+      refetchInterval: query => pageItems(query.state.data).some(item => ["queued", "running"].includes(item.attention_state)) ? 3000 : 30000,
       enabled: !history,
     }),
     records = useQuery({
-      queryKey: ["organization", "history"],
-      queryFn: () => api<Row[]>("/organization/history"),
-      refetchInterval: 3000,
+      queryKey: ["organization", "history", page],
+      queryFn: ({ signal }) => api<WorkPage | Row[]>(`/organization/history?page=${page}`, { signal }),
+      refetchInterval: 30000,
       enabled: history,
     }),
     { data: libraries = [] } = useQuery({
       queryKey: ["libraries"],
-      queryFn: () => api<Row[]>("/libraries"),
+      queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }),
     });
   const currentQuery = history ? records : query;
-  const files = [...(currentQuery.data || [])].sort(
+  const files = [...pageItems(currentQuery.data)].sort(
       (a, b) =>
         (a.work_id || a.id).localeCompare(b.work_id || b.id) ||
         a.path.localeCompare(b.path),
     ),
-    selectable = files.filter((f) => !["queued", "running"].includes(f.organization_job?.state) && !["queued", "running"].includes(f.attention_state)),
-    selected = selectable.filter((f) => selection.includes(f.id));
+    selectable = files.filter((f) => !["queued", "running"].includes(f.organization_job?.state) && !["queued", "running"].includes(f.attention_state));
+  files.forEach(file => selectionRows.current.set(file.id, file));
+  for (const id of selectionRows.current.keys()) if (!selection.includes(id) && !files.some(file => file.id === id)) selectionRows.current.delete(id);
+  const selected = selection.map(id => selectionRows.current.get(id)).filter((file): file is Row => !!file);
   useEffect(() => {
-    const currentFiles = currentQuery.data;
+    const currentFiles = pageItems(currentQuery.data);
     if (currentFiles)
       setSelection((current) => {
         const visible = current.filter((id) =>
-          currentFiles.some((file) => file.id === id && !["queued", "running"].includes(file.organization_job?.state)
-            && !["queued", "running"].includes(file.attention_state)),
+          !currentFiles.some((file) => file.id === id && (["queued", "running"].includes(file.organization_job?.state)
+            || ["queued", "running"].includes(file.attention_state))),
         );
         return visible.length === current.length ? current : visible;
       });
   }, [currentQuery.data]);
-  async function cleanup(ids: string[]) {
-    const result = await run(() => post("/organization/history/cleanup", { ids }), "已清除记录");
-    if (result) setSelection(current => current.filter(id => !ids.includes(id)));
+  async function cleanup(ids?: string[]) {
+    const result = await run(async () => {
+      const selectedIds = ids || (await api<Row[]>("/organization/history")).map(item => item.id);
+      return selectedIds.length ? post("/organization/history/cleanup", { ids: selectedIds }) : { cleared: 0 };
+    }, "已清除记录");
+    if (result) setSelection(current => ids ? current.filter(id => !ids.includes(id)) : []);
   }
   async function preview() {
     const result = await run(
@@ -1153,7 +1168,7 @@ export function OrganizePage() {
         title="整理"
         description=""
         actions={
-          history && files.length > 0 ? <Button variant="outline" disabled={busy} onClick={() => cleanup(files.map(file => file.id))}>清除全部</Button> : undefined
+          history && files.length > 0 ? <Button variant="outline" disabled={busy} onClick={() => cleanup()}>清除全部</Button> : undefined
         }
       />
           <div className="section-toolbar">
@@ -1173,6 +1188,7 @@ export function OrganizePage() {
                   key={key}
                   onClick={() => {
                     setStatus(key);
+                    setPage(1);
                     setSelection([]);
                   }}
                 >
@@ -1191,12 +1207,12 @@ export function OrganizePage() {
             <>
               <div className="selection-bar organization-selection">
                 <CheckBox
-                  checked={!!selectable.length && selection.length === selectable.length}
+                  checked={!!selectable.length && selectable.every(f => selection.includes(f.id))}
                   indeterminate={
-                    selection.length > 0 && selection.length < selectable.length
+                    selectable.some(f => selection.includes(f.id)) && !selectable.every(f => selection.includes(f.id))
                   }
                   onChange={(v) =>
-                    setSelection(v ? selectable.map((f) => f.id) : [])
+                    setSelection(current => v ? [...new Set([...current, ...selectable.map(f => f.id)])] : current.filter(id => !selectable.some(f => f.id === id)))
                   }
                   label={`已选择 ${selection.length} ${history ? "条记录" : "个文件"}`}
                 />
@@ -1239,6 +1255,7 @@ export function OrganizePage() {
                 </div>
               </div>
               <OrganizationGroups
+                pagination={workPagination(currentQuery.data, setPage)}
                 key={status}
                 files={files}
                 selection={selection}

@@ -13,7 +13,7 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { api, post, put, type Row } from "../api";
+import { api, post, put, pageItems, workPagination, type Row, type WorkPage } from "../api";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { DownloadForm, SubscriptionForm } from "../components/dialogs";
@@ -41,7 +41,7 @@ export function SubscriptionsPage({
 }) {
   const query = useQuery({
       queryKey: ["subscriptions"],
-      queryFn: () => api<Row[]>("/subscriptions"),
+      queryFn: ({ signal }) => api<Row[]>("/subscriptions", { signal }),
       refetchInterval: 10000,
     }),
     [edit, setEdit] = useState<Row | null>(null),
@@ -50,7 +50,7 @@ export function SubscriptionsPage({
     [search, setSearch] = useState(""),
     [page, setPage] = useState(1),
     [previewPage, setPreviewPage] = useState(1),
-    { run, busy } = useAction();
+    { run, busy } = useAction(["subscriptions", "work", "works", "downloads", "summary"]);
   const isCancelled = (item: Row) => item.cancelled ?? (!item.enabled && !item.completed);
   const visible = (query.data || []).filter(item => (kind === "rss" ? item.kind === "rss" : item.kind === "kazumi" && (kind === "cancelled" ? isCancelled(item) : !isCancelled(item) && (kind === "completed" ? item.completed : !item.completed && item.enabled))) && item.work?.title.includes(search));
   const currentPage = Math.min(page, Math.max(1, Math.ceil(visible.length / 20)));
@@ -223,6 +223,7 @@ export function SubscriptionsPage({
 }
 
 export function DownloadsPage() {
+  const [seasonPages, setSeasonPages] = useState<Record<string, number>>({});
   const [add, setAdd] = useState(false),
     [editDownload, setEditDownload] = useState<Row | null>(null),
     [status, setStatus] = useState(""),
@@ -231,35 +232,52 @@ export function DownloadsPage() {
     [remoteFiles, setRemoteFiles] = useState<Row[]>([]),
     [selectedFiles, setSelectedFiles] = useState<number[]>([]),
     [adopt, setAdopt] = useState<Row | null>(null),
-    [, setPage] = useState(1),
+    [page, setPage] = useState(1),
     [selection, setSelection] = useState<string[]>([]),
     [batchErrors, setBatchErrors] = useState<Row[]>([]),
     [library, setLibrary] = useState(""),
-    { run, busy } = useAction();
+    { run, busy } = useAction(["downloads", "download-detail", "remote-tasks", "files", "organization", "work", "works", "summary"]);
   const query = useQuery({
-      queryKey: ["downloads"],
-      queryFn: () => api<Row[]>("/downloads"),
-      refetchInterval: 3000,
+      queryKey: ["downloads", page, status, seasonPages],
+      queryFn: ({ signal }) => api<WorkPage | Row[]>(`/downloads?page=${page}&status=${status}&season_pages=${encodeURIComponent(JSON.stringify(seasonPages))}`, { signal }),
+      placeholderData: previous => previous,
+      refetchInterval: query => pageItems(query.state.data).some(t => ["queued", "resolving", "downloading", "pausing", "archiving"].includes(t.state)) ? 3000 : 15000,
+      enabled: scope === "managed",
     }),
     { data: downloaders = [] } = useQuery({
       queryKey: ["downloaders"],
-      queryFn: () => api<Row[]>("/downloaders"),
+      queryFn: ({ signal }) => api<Row[]>("/downloaders", { signal }),
     }),
     { data: libraries = [] } = useQuery({
       queryKey: ["libraries"],
-      queryFn: () => api<Row[]>("/libraries"),
+      queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }),
     });
   const remote = useQuery({
     queryKey: ["remote-tasks", scope],
-    queryFn: () => api<Row[]>(`/downloaders/${scope}/tasks`),
+    queryFn: ({ signal }) => api<Row[]>(`/downloaders/${scope}/tasks`, { signal }),
     enabled: scope !== "managed",
     refetchInterval: 5000,
   });
   const managed = scope === "managed",
-    items = (managed ? query.data : remote.data) || [],
-    visible = items.filter((i) => !status || i.state === status || (status === "downloading" && i.state === "resolving")),
+    items = managed ? pageItems(query.data) : remote.data || [],
+    visible = items.filter((i) => !status || i.state === status || (status === "downloading" && i.state === "resolving") || (status === "paused" && i.state === "pausing")),
     error = managed ? query.error : remote.error,
     loading = managed ? query.isLoading : remote.isLoading;
+  const taskDetail = useQuery({ queryKey: ["download-detail", selected?.id],
+    queryFn: ({ signal }) => api<Row>(`/downloads/${selected!.id}`, { signal }), enabled: managed && !!selected,
+    refetchInterval: managed && selected ? 3000 : false });
+  const selectedTask = selected && { ...selected, ...(managed ? taskDetail.data : {}) };
+  const sourceInfo = selectedTask?.source_info;
+  const canAct = (item: Row, operation: string) => managed ? item.actions?.includes(operation) :
+    item.progress < 1 && (operation === "pause" ? ["queued", "downloading", "seeding"].includes(item.state) : operation === "resume" ? item.state === "paused" : operation === "cancel");
+  const batchAvailable = (operation: string) => selection.some(id => {
+    const item = items.find(t => t.id === id);
+    return !item || canAct(item, operation);
+  });
+  const errorCounts = batchErrors.reduce<Record<string, number>>((counts, result) => {
+    counts[result.error] = (counts[result.error] || 0) + 1;
+    return counts;
+  }, {});
   async function batch(action: string) {
     const result = await run(() => post<Row>("/downloads/batch", { ids: selection, action }), "已处理");
     if (result) { setBatchErrors(result.results.filter((r: Row) => !r.ok)); setSelection([]); }
@@ -283,7 +301,7 @@ export function DownloadsPage() {
     if (downloader && id) {
       const data = await run(
         () => api<Row[]>(`/downloaders/${downloader}/tasks/${id}/files`),
-        "",
+        "", [],
       );
       if (data) {
         setRemoteFiles(data);
@@ -292,7 +310,7 @@ export function DownloadsPage() {
     }
   }
   async function editTask(item: Row) {
-    const data = await run(() => api<Row>(`/downloads/${item.id}`), "");
+    const data = await run(() => api<Row>(`/downloads/${item.id}`), "", []);
     if (data) {
       setSelected(null);
       setEditDownload({ ...data, downloader_id: data.downloader_id || "",
@@ -302,14 +320,15 @@ export function DownloadsPage() {
     }
   }
   const canEdit = (item: Row) => managed && ["failed", "cancelled"].includes(item.state) &&
-    !item.details?.file_ids?.length && !item.details?.local_path;
+    !item.details?.file_ids?.length && item.progress < 1;
   const canSelect = (item: Row) => item.state === "paused" && item.progress < 1;
   async function cleanup(item: Row) {
     const result = await run(() => post(`/downloads/${item.id}/cleanup`), "任务已清理，下载文件保留");
     if (result) setSelected(null);
   }
   const active = items.filter((i) => i.state === "downloading"),
-    speed = active.reduce((sum, i) => sum + (i.speed || 0), 0);
+    summary = managed && query.data && !Array.isArray(query.data) ? query.data.summary : undefined,
+    speed = summary?.speed ?? active.reduce((sum, i) => sum + (i.speed || 0), 0);
   return (
     <>
       <PageHead
@@ -354,7 +373,7 @@ export function DownloadsPage() {
           <div>
             <small>正在下载</small>
             <strong>
-              {active.length}
+              {summary?.downloading ?? active.length}
               <em>项任务</em>
             </strong>
           </div>
@@ -378,6 +397,7 @@ export function DownloadsPage() {
             ["", "全部"],
             ["queued", "排队中"],
             ["downloading", "下载中"],
+            ["paused", "已暂停"],
             ["awaiting_approval", "待归档"],
             ["archived", "已归档"],
             ["failed", "失败"],
@@ -385,7 +405,7 @@ export function DownloadsPage() {
             <button
               key={key}
               className={status === key ? "active" : ""}
-              onClick={() => { setStatus(key); setPage(1); setSelection([]); }}
+              onClick={() => { setStatus(key); setPage(1); setSeasonPages({}); setSelection([]); }}
             >
               {label}
             </button>
@@ -396,7 +416,7 @@ export function DownloadsPage() {
           value={scope}
           onChange={(e) => {
             setScope(e.target.value);
-            setPage(1); setSelection([]);
+            setPage(1); setSeasonPages({}); setSelection([]);
             setStatus("");
           }}
         >
@@ -413,8 +433,8 @@ export function DownloadsPage() {
           接管的任务完成后进入整理。
         </div>
       )}
-      {managed && !!visible.length && <div className="selection-bar"><CheckBox label={`已选 ${selection.length} 项`} checked={visible.every(t => selection.includes(t.id))} indeterminate={selection.length > 0 && !visible.every(t => selection.includes(t.id))} onChange={on => setSelection(on ? visible.map(t => t.id) : [])} /><div className="toolbar-actions">{[["retry", "重试"], ["pause", "暂停"], ["resume", "继续"], ["cancel", "取消"], ["cleanup", "清理"]].map(([action, label]) => <Button key={action} size="sm" variant="outline" disabled={busy || !selection.length} onClick={() => batch(action)}>{label}</Button>)}</div></div>}
-      {!!batchErrors.length && <div role="alert" className="form-error">{batchErrors.map(r => <p key={r.id}>{items.find(t => t.id === r.id)?.title || r.id}：{r.error}</p>)}</div>}
+      {managed && !!visible.length && <div className="selection-bar"><CheckBox label={`已选 ${selection.length} 项`} checked={visible.every(t => selection.includes(t.id))} indeterminate={visible.some(t => selection.includes(t.id)) && !visible.every(t => selection.includes(t.id))} onChange={on => setSelection(current => on ? [...new Set([...current, ...visible.map(t => t.id)])] : current.filter(id => !visible.some(t => t.id === id)))} /><div className="toolbar-actions">{[["retry", "重试"], ["pause", "暂停"], ["resume", "继续"], ["cancel", "取消"], ["cleanup", "清理"]].map(([action, label]) => <Button key={action} size="sm" variant="outline" disabled={busy || !batchAvailable(action)} onClick={() => batch(action)}>{label}</Button>)}</div></div>}
+      {!!batchErrors.length && <div role="alert" className="form-error">{Object.entries(errorCounts).map(([error, count]) => <p key={error}>{error}{count > 1 ? `（${count} 项）` : ""}</p>)}</div>}
       {loading ? (
         <Loading />
       ) : error ? (
@@ -426,7 +446,10 @@ export function DownloadsPage() {
         />
       ) : (
         <div className="download-list">
-          <TaskGroups key={`${scope}:${status}`} rows={visible} selected={selection} onSelection={managed ? setSelection : undefined} render={(item) => (
+          <TaskGroups key={`${scope}:${status}`} rows={visible} pagination={managed ? workPagination(query.data, setPage) : undefined}
+            onSeasonPage={(key, page) => setSeasonPages(current => ({ ...current, [key]: page }))}
+            loadSelection={(workId, season) => api<Row[]>(`/downloads/selection?work_id=${encodeURIComponent(workId || "")}&status=${status}${season === undefined ? "" : `&season=${season ?? "none"}`}`)}
+            selected={selection} onSelection={managed ? setSelection : undefined} render={(item) => (
             <article className="download-row" key={item.id}>
               {managed && <CheckBox label="" ariaLabel={`选择 ${item.title}`} checked={selection.includes(item.id)} onChange={on => setSelection(on ? [...selection, item.id] : selection.filter(id => id !== item.id))} />}
               <div className="download-file-icon">
@@ -464,21 +487,23 @@ export function DownloadsPage() {
                 <span>{item.details?.received_bytes ? `已下载 ${bytes(item.details.received_bytes)}` : `${bytes(item.speed || 0)}/s`}</span>
               </div>
               <div className="row-actions">
-                {["downloading", "seeding"].includes(item.state) && item.progress < 1 && !item.can_cleanup && !item.details?.builtin && !["http", "ffmpeg"].includes(item.details?.engine) && (
+                {canAct(item, "pause") && (
                   <Button
                     variant="ghost"
                     size="icon"
                     aria-label="暂停下载"
+                    disabled={busy}
                     onClick={() => action(item, "pause")}
                   >
                     <Pause size={17} />
                   </Button>
                 )}
-                {item.state === "paused" && item.progress < 1 && (
+                {canAct(item, "resume") && (
                   <Button
                     variant="ghost"
                     size="icon"
                     aria-label="继续下载"
+                    disabled={busy}
                     onClick={() => action(item, "resume")}
                   >
                     <Play size={17} />
@@ -523,15 +548,21 @@ export function DownloadsPage() {
         onClose={() => setSelected(null)}
         wide
       >
-        {selected && (
+        {selectedTask && (
           <>
             <div className="section-title">
-              <h3>{selected.title || selected.name}</h3>
-              <Badge state={selected.state} />
+              <h3>{selectedTask.title || selectedTask.name}</h3>
+              <Badge state={selectedTask.state} />
             </div>
-            <div className="callout">
-              {selected.progress >= 1 ? "清理任务会保留文件" : "暂停后可调整下载文件"}
-            </div>
+            {managed && taskDetail.isLoading && <Loading />}
+            {managed && taskDetail.error && <ErrorState error={taskDetail.error} retry={() => taskDetail.refetch()} />}
+            {sourceInfo && <dl className="download-source">
+              {!!sourceInfo.name && <div><dt>来源</dt><dd>{sourceInfo.name}</dd></div>}
+              {!!sourceInfo.road && <div><dt>线路</dt><dd>{sourceInfo.road}{sourceInfo.episode ? ` · ${sourceInfo.episode}` : ""}</dd></div>}
+              {[[sourceInfo.url, sourceInfo.is_page ? "播放页" : "下载地址"], [sourceInfo.work_url, "作品页"]].map(([url, label]) =>
+                /^https?:\/\//i.test(url || "") && <div key={label}><dt>{label}</dt><dd><a href={url} target="_blank" rel="noopener noreferrer">{url}</a></dd></div>)}
+            </dl>}
+            {remoteFiles.length > 0 && selectedTask.progress < 1 && <p className="muted">暂停后可调整下载文件</p>}
             {remoteFiles.length > 0 && (
               <div className="table-wrap">
                 <table>
@@ -549,7 +580,7 @@ export function DownloadsPage() {
                         <td>
                           <input
                             type="checkbox"
-                            disabled={!canSelect(selected)}
+                            disabled={!canSelect(selectedTask)}
                             aria-label={`下载 ${f.name}`}
                             checked={selectedFiles.includes(f.index)}
                             onChange={(e) =>
@@ -572,15 +603,19 @@ export function DownloadsPage() {
                 </table>
               </div>
             )}
-            {selected.error && (
-              <div className="form-error">{selected.error}</div>
+            {selectedTask.error && (
+              <div className="form-error">{selectedTask.error}</div>
             )}
             <div className="dialog-footer">
-              {canEdit(selected) && <Button variant="outline" disabled={busy} onClick={() => editTask(selected)}>修改设置</Button>}
-              {selected.can_cleanup ? <Button disabled={busy} onClick={() => cleanup(selected)}>清理任务</Button> : <Button
+              {managed && selectedTask.state === "failed" && <Button variant="outline" disabled={busy} onClick={() => action(selectedTask, "retry")}>重试</Button>}
+              {canEdit(selectedTask) && <Button variant="outline" disabled={busy} onClick={() => editTask(selectedTask)}>修改设置</Button>}
+              {canAct(selectedTask, "pause") && <Button variant="outline" disabled={busy} onClick={() => action(selectedTask, "pause")}>暂停</Button>}
+              {canAct(selectedTask, "resume") && <Button variant="outline" disabled={busy} onClick={() => action(selectedTask, "resume")}>继续</Button>}
+              {selectedTask.can_cleanup ? <Button disabled={busy} onClick={() => cleanup(selectedTask)}>清理任务</Button> : canAct(selectedTask, "cancel") && <Button
+                disabled={busy}
                 variant="destructive"
                 onClick={async () => {
-                  await action(selected, "cancel");
+                  await action(selectedTask, "cancel");
                   setSelected(null);
                 }}
               >
@@ -590,21 +625,21 @@ export function DownloadsPage() {
                 <Button
                   variant="outline"
                   onClick={() => {
-                    setAdopt(selected);
+                    setAdopt(selectedTask);
                     setSelected(null);
                   }}
                 >
                   接管并手动整理
                 </Button>
               )}
-              {remoteFiles.length > 0 && selected.progress < 1 && (
+              {remoteFiles.length > 0 && selectedTask.progress < 1 && (
                 <Button
-                  disabled={busy || !selectedFiles.length || !canSelect(selected)}
+                  disabled={busy || !selectedFiles.length || !canSelect(selectedTask)}
                   onClick={() =>
                     run(
                       () =>
                         post(
-                          `/downloaders/${managed ? selected.downloader_id : scope}/tasks/${managed ? selected.remote_id : selected.id}/select`,
+                          `/downloaders/${managed ? selectedTask.downloader_id : scope}/tasks/${managed ? selectedTask.remote_id : selectedTask.id}/select`,
                           { indices: selectedFiles },
                         ),
                       "文件选择已保存",

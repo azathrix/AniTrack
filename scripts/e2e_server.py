@@ -1,4 +1,5 @@
 """Disposable real API server for browser tests. Never uses an existing user database."""
+import asyncio
 import os
 import shutil
 import struct
@@ -10,7 +11,7 @@ from pathlib import Path
 import uvicorn
 from app.providers import PROVIDERS
 from fastapi import Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 
 def fixture_poster():
@@ -37,6 +38,9 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
     class FixtureMetadata:
         """Only this disposable test process replaces the upstream metadata adapter."""
         async def detail(self, identity, kind="tv"):
+            if str(identity).startswith("88"):
+                return {"provider": "tmdb", "external_id": str(identity), "external_ids": {"tmdb": str(identity)},
+                    "kind": kind, "title": f"影视录入-{identity}", "year": 2026, "poster": "", "seasons": [], "episodes": []}
             return {"provider": "tmdb", "external_id": str(identity), "kind": kind, "title": "星河日记",
                 "year": 2026 if str(identity) == "9990001" else 1999, "poster": str(shows / "poster.png"),
                 "overview": "固定测试作品资料。", "external_ids": {"tmdb": str(identity)},
@@ -67,6 +71,51 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
     from fastapi import APIRouter
     fixtures = APIRouter()
     website_counts = {}
+
+    @fixtures.post("/fixtures/download-pause/{scope}")
+    def pause_download_fixture(scope: str):
+        from uuid import uuid4
+
+        from app.db import session, set_setting
+        from app.models import Job, Library, Work
+        from app.schemas import DownloadInput
+        from app.transfers import enqueue_download
+        from sqlalchemy import select
+        label = f"暂停测试-{scope}-{uuid4().hex[:5]}"
+        destination = media / label
+        destination.mkdir()
+        with session() as db:
+            set_setting(db, "storage", {"download_path": str(media / "downloads")})
+            library = Library(name=label, path=str(destination), kind="tv")
+            db.add(library)
+            db.flush()
+            work = Work(title=label, confirmed=True, library_id=library.id)
+            db.add(work)
+            db.flush()
+            tasks = []
+            for episode in range(1, 4):
+                task, _ = enqueue_download(db, DownloadInput(title=f"{label} · 第{episode}集", builtin=True,
+                    uri=f"http://127.0.0.1:8099/fixtures/pause-video/{label}-{episode}.mp4",
+                    work_id=work.id, library_id=library.id, season=1, episode=episode, origin="resource"))
+                task.state = "paused"
+                job = db.scalar(select(Job).where(Job.kind == "download", Job.payload["task_id"].as_string() == task.id))
+                job.state = "paused"
+                tasks.append({"id": task.id, "title": task.title})
+            return {"work_id": work.id, "tasks": tasks}
+
+    @fixtures.get("/fixtures/pause-video/{name}")
+    async def pause_video_fixture(name: str, request: Request):
+        data = bytes(range(256)) * 32768
+        offset = int(request.headers.get("range", "bytes=0-").split("=")[1].rstrip("-"))
+        async def content():
+            for start in range(offset, len(data), 65536):
+                await asyncio.sleep(0.05)
+                yield data[start:start + 65536]
+        headers = {"Content-Length": str(len(data) - offset), "ETag": '"pause-fixture"'}
+        if "range" in request.headers:
+            headers["Content-Range"] = f"bytes {offset}-{len(data) - 1}/{len(data)}"
+        return StreamingResponse(content(), status_code=206 if "range" in request.headers else 200,
+            headers=headers, media_type="video/mp4")
 
     @fixtures.post("/fixtures/playback/{scope}")
     def playback_fixture(scope: str):
@@ -111,6 +160,44 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
     @fixtures.get("/fixtures/play-search/{scope}")
     def playback_search(scope: str):
         return Response(f'<article><a href="/fixtures/play-show/{scope}">播放测试-{scope}</a></article>', media_type="text/html")
+
+    @fixtures.get("/fixtures/vod/{scope}")
+    def vod_fixture(scope: str, ids: str = "", pg: int = 1, wd: str = ""):
+        base = "http://127.0.0.1:8099"
+        if ids:
+            if scope.startswith("library-"):
+                play_url = f"正片${base}/fixtures/play-media/sample.mp4?item={scope}-{ids}#预告${base}/fixtures/play-media/sample.mp4?trailer=1" if int(ids) % 2 == 0 else f"第02集${base}/fixtures/play-media/sample.mp4?item={scope}-{ids}-2#第01集${base}/fixtures/play-media/sample.mp4?item={scope}-{ids}-1"
+                return {"code": 1, "list": [{"vod_id": ids, "vod_play_from": "高清", "vod_play_url": play_url}]}
+            return {"code": 1, "list": [{"vod_id": ids, "vod_play_from": "高清$$$备用",
+                "vod_play_url": f"第02集${base}/fixtures/play-media/index.m3u8#第01集${base}/fixtures/play-media/sample.mp4$$$正片${base}/fixtures/play-media/sample.mp4"}]}
+        rows = [{"vod_id": i, "vod_name": f"影视-{scope}-{i:02d}", "type_name": "欧美剧" if i % 2 else "科幻片",
+                 "vod_pic": f"{base}/fixtures/vod-poster"} for i in range(1, 23)]
+        return {"code": 1, "pagecount": 2, "list": rows[(pg - 1) * 20:pg * 20]}
+
+    @fixtures.post("/fixtures/vod-library/{scope}")
+    def vod_library_fixture(scope: str):
+        from app.db import session, set_setting
+        from app.models import Library, Rule
+        playback_fixture(scope)
+        with session() as db:
+            libraries = {}
+            for kind in ["tv", "movie"]:
+                folder = media / f"vod-{scope}-{kind}"
+                folder.mkdir(exist_ok=True)
+                library = Library(name=f"影视-{scope}-{kind}", path=str(folder), kind=kind)
+                db.add(library)
+                db.flush()
+                libraries[kind] = library.id
+            rule = Rule(name=f"影视录入-{scope}", document={"provider": "maccms", "name": f"影视录入-{scope}",
+                "baseURL": f"http://127.0.0.1:8099/fixtures/vod/library-{scope}", "referer": "http://127.0.0.1:8099/fixtures/play-page/vod"})
+            db.add(rule)
+            set_setting(db, "storage", {"download_path": str(media / "downloads")})
+            db.flush()
+            return {"rule_id": rule.id, "name": rule.name, "libraries": libraries}
+
+    @fixtures.get("/fixtures/vod-poster")
+    def vod_poster():
+        return Response(fixture_poster(), media_type="image/png")
 
     @fixtures.get("/fixtures/play-show/{scope}")
     def playback_show(scope: str):
@@ -245,13 +332,15 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
                     size=path.stat().st_size, mtime=path.stat().st_mtime, state=state, parsed={"title": item.title}))
         return {"title": title, "count": 302}
 
+
     @fixtures.post("/fixtures/upscale/{scope}")
     def upscale_fixture(scope: str):
         if scope not in {"desktop", "mobile"}:
             return JSONResponse({"detail": "unknown fixture"}, status_code=400)
-        from app.db import session
-        from app.models import Library, MediaFile, Work, Season, now
         from uuid import uuid4
+
+        from app.db import session
+        from app.models import Library, MediaFile, Season, Work, now
         folder = media / f"upscale-{scope}-{uuid4().hex[:8]}"
         folder.mkdir(exist_ok=True)
         with session() as db:

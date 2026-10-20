@@ -35,11 +35,11 @@ export function DownloadForm({
 }) {
   const { data: downloaders = [] } = useQuery({
     queryKey: ["downloaders"],
-    queryFn: () => api<Row[]>("/downloaders"),
+    queryFn: ({ signal }) => api<Row[]>("/downloaders", { signal }),
   });
   const { data: libraries = [] } = useQuery({
     queryKey: ["libraries"],
-    queryFn: () => api<Row[]>("/libraries"),
+    queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }),
   });
   const [form, setForm] = useState<Row>({
       uri: "",
@@ -62,7 +62,7 @@ export function DownloadForm({
   const remoteLocked = !!initial.remote_id;
   const isTorrent = form.uri.startsWith("torrent:");
   const needsDownloader = form.uri.startsWith("magnet:") || isTorrent ||
-    (form.resource_type !== "hls" && form.resource_type !== "page" && !/\.m3u8(?:[?#]|$)/i.test(form.uri));
+    (!form.builtin && form.resource_type !== "hls" && form.resource_type !== "page" && !/\.m3u8(?:[?#]|$)/i.test(form.uri));
   const numberOrEmpty = (value: any) =>
     value === "" || value == null ? undefined : Number(value);
   const autoArchive =
@@ -167,7 +167,7 @@ export function DownloadForm({
               value={form.downloader_id}
               onChange={(e) => set("downloader_id", e.target.value)}
             >
-              <option value="">{needsDownloader ? "请选择下载器" : "内置下载（仅支持 HLS）"}</option>
+              <option value="">{needsDownloader ? "请选择下载器" : "内置下载"}</option>
               {downloaders.map((d) => (
                 <option key={d.id} value={d.id} disabled={!d.enabled}>
                   {d.name} · {d.kind}{!d.enabled ? " · 已停用" : ""}
@@ -270,15 +270,15 @@ export function SubscriptionForm({
 }) {
   const { data: downloaders = [] } = useQuery({
     queryKey: ["downloaders"],
-    queryFn: () => api<Row[]>("/downloaders"),
+    queryFn: ({ signal }) => api<Row[]>("/downloaders", { signal }),
   });
   const { data: libraries = [] } = useQuery({
     queryKey: ["libraries"],
-    queryFn: () => api<Row[]>("/libraries"),
+    queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }),
   });
   const { data: feeds = [] } = useQuery({
     queryKey: ["feeds"],
-    queryFn: () => api<Row[]>("/feeds"),
+    queryFn: ({ signal }) => api<Row[]>("/feeds", { signal }),
   });
   const [form, setForm] = useState<Row>({
       work_id: work.id,
@@ -523,6 +523,7 @@ export function MatchDialog({
       })),
     ),
     { run, busy } = useAction();
+  const [phase, setPhase] = useState<"search" | "detail" | "save" | null>(null);
   useEffect(() => {
     const initialQuery = work?.title || files[0]?.parsed?.title;
     if (!initialQuery) return;
@@ -544,6 +545,7 @@ export function MatchDialog({
   }, [provider, kind, work?.title, files[0]?.parsed?.title]);
   async function search(e: FormEvent) {
     e.preventDefault();
+    setPhase("search");
     const data = await run(
       () =>
         direct
@@ -551,19 +553,23 @@ export function MatchDialog({
           : api(
               `/metadata/search?provider=${provider}&kind=${kind}&q=${encodeURIComponent(query)}`,
             ),
-      "",
+      "", [],
     );
+    setPhase(null);
     if (data) setCandidates(data);
   }
   async function choose(item: Row) {
+    setPhase("detail");
     const data = await run(
       () => api(`/metadata/${item.provider}/${item.external_id}?kind=${kind}`),
-      "",
+      "", [],
     );
+    setPhase(null);
     if (data) setSelected(data);
   }
   async function save() {
     if (!selected) return;
+    setPhase("save");
     const result = await run(
       () =>
         post("/metadata/import", {
@@ -582,6 +588,7 @@ export function MatchDialog({
         }),
       "已匹配",
     );
+    setPhase(null);
     if (result) onClose();
   }
   return (
@@ -594,6 +601,7 @@ export function MatchDialog({
       <form className="search-toolbar" onSubmit={search}>
         <select
           aria-label="元数据来源"
+          disabled={busy}
           value={provider}
           onChange={(e) => {
             setProvider(e.target.value);
@@ -606,6 +614,7 @@ export function MatchDialog({
         </select>
         <select
           aria-label="媒体类型"
+          disabled={busy}
           value={kind}
           onChange={(e) => {
             setKind(e.target.value);
@@ -631,7 +640,7 @@ export function MatchDialog({
         />
         <Button disabled={busy}>
           <Search size={16} />
-          查找
+          {phase === "search" ? "搜索中…" : "查找"}
         </Button>
       </form>
       <div className="matching-layout">
@@ -711,12 +720,13 @@ export function MatchDialog({
             <p className="form-error">{recommendationError}</p>
           )}
           {busy || recommending ? (
-            <Loading />
+            <Loading text={phase === "detail" ? "正在获取作品资料…" : phase === "save" ? "正在保存…" : "搜索中…"} />
           ) : candidates.length ? (
             candidates.map((c) => (
               <button
                 className={`candidate ${selected?.external_id === c.external_id ? "selected" : ""}`}
                 key={c.external_id}
+                disabled={busy}
                 onClick={() => choose(c)}
               >
                 <Poster url={c.poster} title={c.title} />
@@ -789,7 +799,7 @@ export function MatchDialog({
         </Button>
         <Button disabled={!selected || busy} onClick={save}>
           <Check size={16} />
-          确认匹配
+          {phase === "save" ? "正在保存…" : "确认匹配"}
         </Button>
       </div>
     </Dialog>

@@ -10,6 +10,7 @@ import {
   Compass,
   Download,
   FolderSync,
+  History,
   Library,
   LogOut,
   Menu,
@@ -33,12 +34,15 @@ import {
 import { DownloadsPage, SubscriptionsPage } from "./pages/Activity";
 import { SettingsPage } from "./pages/Settings";
 import { UpscalePage } from "./components/upscale";
+import { WatchHistoryPage } from "./pages/WatchHistory";
+import { CinemaRedirect } from "./pages/Cinema";
 
 const PlaybackPage = lazy(() => import("./components/online-playback"));
 
 const navigation = [
   { path: "/", label: "媒体库", en: "LIBRARY", icon: Library },
   { path: "/discover", label: "发现", en: "DISCOVER", icon: Compass },
+  { path: "/history", label: "观看记录", en: "HISTORY", icon: History },
   { path: "/subscriptions", label: "追番", en: "FOLLOWING", icon: Bell },
   { path: "/organize", label: "整理", en: "ORGANIZE", icon: FolderSync },
   { path: "/downloads", label: "下载", en: "DOWNLOADS", icon: Download },
@@ -131,7 +135,7 @@ export default function App() {
     navigate = useNavigate(),
     auth = useQuery({
       queryKey: ["auth"],
-      queryFn: () => api("/auth/status"),
+      queryFn: ({ signal }) => api("/auth/status", { signal }),
       retry: false,
     });
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(
@@ -141,7 +145,7 @@ export default function App() {
     [selected, setSelected] = useState("");
   const summary = useQuery({
     queryKey: ["summary"],
-    queryFn: () => api("/summary"),
+    queryFn: ({ signal }) => api("/summary", { signal }),
     enabled: !!auth.data?.authenticated && !watching,
     refetchInterval: 30000,
   });
@@ -251,11 +255,14 @@ export default function App() {
                 element={<DiscoveryPage onOpen={setSelected} />}
               />
               <Route path="/organize" element={<OrganizePage />} />
+              <Route path="/discover/search" element={<DiscoveryPage onOpen={setSelected} />} />
               <Route
                 path="/subscriptions"
                 element={<SubscriptionsPage onOpen={setSelected} />}
               />
               <Route path="/downloads" element={<DownloadsPage />} />
+              <Route path="/history" element={<WatchHistoryPage />} />
+              <Route path="/cinema" element={<CinemaRedirect />} />
               <Route path="/upscale" element={<UpscalePage />} />
               <Route path="/settings" element={<SettingsPage />} />
               <Route path="*" element={<LibraryPage onOpen={setSelected} />} />

@@ -8,12 +8,13 @@ from urllib.parse import urlsplit
 from sqlalchemy import select
 
 from .db import get_setting, session, set_setting
+from .download_control import builtin, controlled, stop_state, stopped
 from .downloaders import adapter
 from .media import VIDEO_EXTENSIONS, episode_status, parse_name, probe
-from .models import DownloadTask, Downloader, EpisodeMapping, Job, Library, MediaFile, OrganizationPlan, Rule, Work
+from .models import DownloadTask, Downloader, EpisodeMapping, Job, Library, MediaFile, OrganizationPlan, Rule, Work, uid
 from .organizer import execute_plan, make_plan
 from .paths import checked_path, map_remote_path
-from .resources import KazumiProvider, resolve_media, resource_key
+from .resources import resource_provider, resolve_media, resource_key
 from .schemas import DownloadInput
 from .security import decrypt, encrypt
 
@@ -46,7 +47,22 @@ def validate_download(db, data: DownloadInput):
     return auto_organize
 
 
-def enqueue_download(db, data: DownloadInput):
+def recoverable(task):
+    return (task.state in {"failed", "cancelled"} and task.progress < 1
+        and not task.details.get("file_ids") and (not task.remote_id or task.details.get("detached")))
+
+
+def reset_source(task):
+    """A new source gets separate partial files; never mix or delete the old bytes."""
+    previous = {"uri": task.uri, "error": task.error,
+        **{k: task.details[k] for k in ("local_path", "attempt_id") if k in task.details}}
+    retained = {k: task.details[k] for k in ("origin", "builtin", "auto_organize") if k in task.details}
+    task.details = {**retained, "attempt_id": uid(),
+        "attempt_history": [*task.details.get("attempt_history", []), previous]}
+    task.progress, task.speed, task.eta = 0, 0, None
+
+
+def enqueue_download(db, data: DownloadInput, *, recover=False):
     auto_organize = validate_download(db, data)
     key = resource_key(data.uri)
     episode_key = f"{data.work_id}:{data.season}:{data.episode}" if data.work_id and data.season is not None and data.episode is not None else None
@@ -63,18 +79,32 @@ def enqueue_download(db, data: DownloadInput):
         if not movie:
             query = query.where(DownloadTask.season == data.season, DownloadTask.episode == data.episode)
         existing = db.scalar(query)
-    if existing:
+    if existing and not (recover and recoverable(existing)):
         return existing, False
+    if existing:
+        assert_download_idle(db, existing.id)
+        # A resource belonging to another work must never be reassigned by recovery.
+        if existing.work_id != data.work_id:
+            return existing, False
     if data.work_id and data.episode is not None:
         status = next((e for e in episode_status(db, data.work_id) if e["season"] == data.season and e["number"] == data.episode), None)
         if status and (status["state"] in {"collected", "downloading"} or (
                 status["state"] == "unaired" and not (data.builtin and data.rule_id))):
             raise ValueError("该集已收录、正在下载或尚未播出")
-    task = DownloadTask(downloader_id=data.downloader_id, work_id=data.work_id, library_id=data.library_id,
+    if existing:
+        reset_source(existing)
+        task = existing
+        task.remote_id, task.cleaned_at, task.state, task.error = "", None, "queued", ""
+        task.downloader_id, task.library_id = data.downloader_id, data.library_id
+        task.season, task.episode = data.season, data.episode
+        task.uri, task.resource_key, task.episode_key, task.title = data.uri, key, episode_key, data.title
+    else:
+        task = DownloadTask(downloader_id=data.downloader_id, work_id=data.work_id, library_id=data.library_id,
         season=data.season, episode=data.episode, title=data.title, uri=data.uri, resource_key=key, episode_key=episode_key,
-        details={"resource_type": data.resource_type, "headers_secret": encrypt(data.headers), "selected_files": data.selected_files,
+        details={})
+    task.details = {**task.details, "resource_type": data.resource_type, "headers_secret": encrypt(data.headers), "selected_files": data.selected_files,
                  "rule_id": data.rule_id, "origin": data.origin, "auto_organize": auto_organize,
-                 "episode_end": data.episode_end, "builtin": data.builtin})
+                 "episode_end": data.episode_end, "builtin": data.builtin}
     if movie:
         reserve_episode(db, task)
     db.add(task)
@@ -112,9 +142,19 @@ def assert_download_idle(db, task_id):
 
 async def dispatch_download(task_id, report):
     with session() as db:
+        internal = builtin(db.get(DownloadTask, task_id))
+    if stop_state(task_id):
+        return stopped(task_id)
+    if internal:
+        return await controlled(task_id, lambda: _dispatch_download(task_id, report, internal=True))
+    return await _dispatch_download(task_id, report)
+
+
+async def _dispatch_download(task_id, report, internal=False):
+    with session() as db:
         task = db.get(DownloadTask, task_id)
-        if task.state in {"cancelled", "archived"}:
-            return {"cancelled": True}
+        if task.state == "archived":
+            return {"skipped": True}
         details = dict(task.details)
         uri = task.uri
         headers = decrypt(details.get("headers_secret", ""))
@@ -124,7 +164,7 @@ async def dispatch_download(task_id, report):
             rule = db.get(Rule, details["rule_id"])
             if not rule or not rule.enabled:
                 raise ValueError("资源规则已停用或不存在")
-            headers = {**KazumiProvider(rule.document).headers, **headers}
+            headers = {**resource_provider(rule.document).headers, **headers}
     # A remote failure can be retried without submitting the same torrent again.
     if downloader and remote_id:
         async with adapter(downloader) as remote:
@@ -151,6 +191,19 @@ async def dispatch_download(task_id, report):
             task.details = {**task.details, "phase": "解析中"}
         report(0, "解析播放地址")
         try:
+            if selection := details.get("source_selection"):
+                provider = resource_provider(rule.document)
+                roads = await asyncio.wait_for(provider.chapters(selection["source"]), timeout=30)
+                if selection["road"] >= len(roads):
+                    raise ValueError("播放线路已失效，请重新选择来源")
+                road = roads[selection["road"]]
+                if selection.get("road_name") and road["name"] != selection["road_name"]:
+                    raise ValueError("播放线路已变化，请重新选择来源")
+                matches = [entry for entry in road["episodes"] if (entry.get("id") == selection["episode_id"]
+                    if selection.get("episode_id") else entry["title"] == selection["title"])]
+                if len(matches) != 1:
+                    raise ValueError("原下载条目已变化，请重新选择来源")
+                uri = matches[0]["url"]
             resolved = await asyncio.wait_for(resolve_media(uri, headers), timeout=120)
         except TimeoutError as exc:
             raise ValueError("播放地址解析超时，请重试或更换来源") from exc
@@ -159,7 +212,9 @@ async def dispatch_download(task_id, report):
                 return {"cancelled": True}
         uri, headers, resource_type = resolved["url"], resolved["headers"], resolved["type"]
     if resource_type == "hls" or ".m3u8" in urlsplit(uri).path.lower():
-        return await download_hls(task_id, uri, headers, report)
+        if internal:
+            return await download_hls(task_id, uri, headers, report)
+        return await controlled(task_id, lambda: download_hls(task_id, uri, headers, report))
     if details.get("builtin"):
         return await download_http(task_id, uri, headers, report)
     with session() as db:
@@ -169,16 +224,16 @@ async def dispatch_download(task_id, report):
             if uri.startswith(("torrent:", "magnet:")):
                 raise ValueError("种子或磁链需要选择下载器：qBittorrent、Transmission 或 aria2")
             raise ValueError("未选择下载器；HTTP 直链请选择 aria2，只有 HLS 可以使用内置下载")
-        if uri.startswith(("http://", "https://")) and ".torrent" not in urlsplit(uri).path.lower() and downloader.kind != "aria2":
-            # Some RSS enclosure URLs do not end in .torrent; transfer their torrent bytes.
-            from .network import bounded_request, client
-            import base64
-            async with client() as http:
-                response = await bounded_request(http, "GET", uri, headers=headers,
-                    message="种子响应超过 8 MB；HTTP 媒体直链请选择 aria2 下载器")
-                if not response.content.startswith(b"d"):
-                    raise ValueError("HTTP 媒体直链请选择 aria2 下载器")
-                uri = "torrent:" + base64.b64encode(response.content).decode()
+    if uri.startswith(("http://", "https://")) and ".torrent" not in urlsplit(uri).path.lower() and downloader.kind != "aria2":
+        # Some RSS enclosure URLs do not end in .torrent; transfer their torrent bytes.
+        from .network import bounded_request, client
+        import base64
+        async with client() as http:
+            response = await bounded_request(http, "GET", uri, headers=headers,
+                message="种子响应超过 8 MB；HTTP 媒体直链请选择 aria2 下载器")
+            if not response.content.startswith(b"d"):
+                raise ValueError("HTTP 媒体直链请选择 aria2 下载器")
+            uri = "torrent:" + base64.b64encode(response.content).decode()
     async with adapter(downloader) as remote:
         selecting = bool(details.get("selected_paths") or details.get("selected_files"))
         identity = await remote.add(uri, {"task_id": task_id, "headers": headers, "paused": selecting})
@@ -233,142 +288,156 @@ async def apply_file_selection(remote, identity, details):
         raise ValueError("下载器未确认文件选择，任务保持暂停；请检查后重试")
 
 
+def transfer_progress(task_id, report):
+    started, last_update = time.monotonic(), 0.0
+
+    def update(received, total, transferred, phase, *, force=False, fragments=None):
+        nonlocal last_update
+        current = time.monotonic()
+        if not force and current - last_update < 0.5:
+            return
+        last_update = current
+        amount = min(received / total, 0.99) if total else 0
+        if fragments:
+            amount = min(fragments[0] / max(fragments[1], 1) * 0.95, 0.95)
+        with session(immediate=True) as db:
+            task = db.get(DownloadTask, task_id)
+            halted = task.state in {"pausing", "paused", "cancelled"}
+            task.progress = amount
+            task.speed = 0 if halted else transferred / max(current - started, 0.1)
+            task.eta = None
+            task.details = {**task.details, "received_bytes": received, "total_bytes": total,
+                "phase": task.details.get("phase", phase) if halted else phase,
+                **({"fragments_done": fragments[0], "fragments_total": fragments[1]} if fragments else {})}
+        report(amount, phase)
+    return update
+
+
+async def finish_builtin(task_id, target, temp):
+    if stop_state(task_id):
+        return stopped(task_id)
+    with session() as db:
+        task = db.get(DownloadTask, task_id)
+        task.details = {**task.details, "phase": "校验中"}
+    info = await probe(target if target.exists() else temp)
+    if not info.get("streams"):
+        raise ValueError("下载结果未通过媒体检查，临时文件保留")
+    # Serialize publication with pause/cancel, which run on HTTP worker threads.
+    # Whichever acquires the write transaction first determines the outcome.
+    with session(immediate=True) as db:
+        task = db.get(DownloadTask, task_id)
+        if task.state in {"pausing", "paused", "cancelled"}:
+            return {"cancelled" if task.state == "cancelled" else "paused": True}
+        if not target.exists():
+            os.replace(temp, target)
+        task.details = {**task.details, "media_info": info, "phase": "下载完成"}
+        task.state, task.progress, task.speed, task.eta = "completed", 1, 0, None
+    await register_completed(task_id, [{"path": str(target), "name": task.title, "size": target.stat().st_size}])
+    return {"path": str(target)}
+
+
 async def download_http(task_id, uri, headers, report):
-    from .network import client, http_url
-    http_url(uri)
+    from .http_download import fetch_video
     if not shutil.which("ffprobe"):
         raise ValueError("内置视频下载需要 ffprobe，请使用包含 FFmpeg 的应用镜像")
+    if stop_state(task_id):
+        return stopped(task_id)
     with session() as db:
         task = db.get(DownloadTask, task_id)
         root = checked_path(get_setting(db, "storage").get("download_path", "/data/downloads"), True)
         suffix = PurePosixPath(urlsplit(uri).path).suffix.lower()
-        target = root / (task_id + (suffix if suffix in VIDEO_EXTENSIONS else ".mp4"))
+        attempt_id = task.details.get("attempt_id", task_id)
+        target = checked_path(task.details["local_path"]) if task.details.get("local_path") else root / (attempt_id + (suffix if suffix in VIDEO_EXTENSIONS else ".mp4"))
         temp = target.with_suffix(".part" + target.suffix)
+        checkpoint = task.details.get("http_resume", {})
         task.state = "downloading"
         task.details = {**task.details, "engine": "http", "local_path": str(target), "phase": "连接中"}
+    def save(value):
+        with session() as db:
+            task = db.get(DownloadTask, task_id)
+            task.details = {**task.details, "http_resume": value}
     if not target.exists():
-        received, last_report = 0, 0
-        started = time.monotonic()
         try:
-            async with client() as http:
-                async with http.stream("GET", uri, headers=headers) as response:
-                    response.raise_for_status()
-                    total = int(response.headers.get("content-length", 0))
-                    if total and shutil.disk_usage(root).free < total + 16 * 1024 * 1024:
-                        raise ValueError("下载目录空间不足")
-                    with temp.open("wb") as stream:
-                        async for chunk in response.aiter_bytes(256 * 1024):
-                            with session() as db:
-                                if db.get(DownloadTask, task_id).state == "cancelled":
-                                    return {"cancelled": True}
-                            stream.write(chunk)
-                            received += len(chunk)
-                            if received - last_report >= 1024 * 1024 or (total and received >= total):
-                                amount = min(received / total, 0.99) if total else 0
-                                with session() as db:
-                                    task = db.get(DownloadTask, task_id)
-                                    task.progress = amount
-                                    task.speed = received / max(time.monotonic() - started, 0.1)
-                                    task.details = {**task.details, "received_bytes": received, "total_bytes": total, "phase": "下载中"}
-                                report(amount, f"视频下载中 · {received // 1048576} MB")
-                                last_report = received
-                    if total and total != received:
-                        raise ValueError("下载内容不完整，请重试")
-            with session() as db:
-                task = db.get(DownloadTask, task_id)
-                task.details = {**task.details, "phase": "校验中"}
-            info = await probe(temp)
-            if not info.get("streams"):
-                raise ValueError("下载结果不是有效媒体，请检查来源后重试")
-            with session() as db:
-                task = db.get(DownloadTask, task_id)
-                if task.state == "cancelled":
-                    return {"cancelled": True}
-                task.details = {**task.details, "media_info": info}
-            os.replace(temp, target)
+            await fetch_video(uri, headers, temp, checkpoint, save, transfer_progress(task_id, report))
         except OSError as exc:
             raise ValueError(f"无法写入下载目录，请检查挂载、权限和空间：{exc}") from exc
-    with session() as db:
-        task = db.get(DownloadTask, task_id)
-        task.state, task.progress = "completed", 1
-    await register_completed(task_id, [{"path": str(target), "name": task.title}])
-    return {"path": str(target)}
+    return await finish_builtin(task_id, target, temp)
 
 
 async def download_hls(task_id, uri, headers, report):
-    if not shutil.which("ffmpeg"):
-        raise ValueError("找不到 FFmpeg；请使用包含 FFmpeg 的应用镜像")
+    from .hls_download import prepare_hls
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        raise ValueError("找不到 FFmpeg / ffprobe；请使用包含 FFmpeg 的应用镜像")
+    if stop_state(task_id):
+        return stopped(task_id)
     with session() as db:
         task = db.get(DownloadTask, task_id)
-        config = get_setting(db, "storage")
-        target_root = checked_path(config.get("download_path", "/data/downloads"), True)
-        target = target_root / f"{task_id}.mkv"
+        root = checked_path(get_setting(db, "storage").get("download_path", "/data/downloads"), True)
+        attempt_id = task.details.get("attempt_id", task_id)
+        target = checked_path(task.details["local_path"]) if task.details.get("local_path") else root / f"{attempt_id}.mkv"
         temp = target.with_suffix(".part.mkv")
         task.state = "downloading"
         task.details = {**task.details, "local_path": str(target), "engine": "ffmpeg", "phase": "连接中"}
+    cache = target.parent / f".anitrack-{attempt_id}"
+    if cache.is_symlink():
+        raise ValueError("下载缓存目录不能是符号链接")
     if not target.exists():
-        arguments = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-protocol_whitelist", "http,https,tcp,tls,crypto",
-                     "-rw_timeout", "30000000"]
-        if headers:
-            arguments += ["-headers", "".join(f"{key}: {value}\r\n" for key, value in headers.items())]
-        arguments += ["-i", uri, "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-c", "copy", str(temp)]
-        process = await asyncio.create_subprocess_exec(*arguments, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        measured = {"seconds": 0.0}
-        async def capture():
-            async def progress_lines():
-                while line := await process.stdout.readline():
-                    key, _, value = line.decode(errors="replace").strip().partition("=")
-                    if key == "out_time_us" and value.isdigit():
-                        measured["seconds"] = int(value) / 1_000_000
-            await asyncio.gather(progress_lines(), process.stderr.read())
-            await process.wait()
-        communication = asyncio.create_task(capture())
-        started = time.monotonic()
+        update = transfer_progress(task_id, report)
+        def fragments(received, completed, total, transferred):
+            update(received, 0, transferred, "下载中", fragments=(completed, total), force=completed == total)
         try:
-            while not communication.done():
-                await asyncio.wait({communication}, timeout=2)
-                with session() as db:
-                    if db.get(DownloadTask, task_id).state == "cancelled":
-                        process.terminate()
-                        await communication
-                        return {"cancelled": True}
-                    task = db.get(DownloadTask, task_id)
-                    size = temp.stat().st_size if temp.exists() else 0
-                    task.speed = size / max(time.monotonic() - started, 0.1)
-                    task.details = {**task.details, "received_bytes": size, "media_seconds": measured["seconds"], "phase": "下载中" if size else "连接中"}
-                report(0, f"流媒体下载中 · 已写入 {temp.stat().st_size // 1048576 if temp.exists() else 0} MB")
-            await communication
-            if process.returncode:
-                raise ValueError("流媒体下载失败；请检查资源是否过期后重试，重试会重新解析播放页")
-            with session() as db:
-                task = db.get(DownloadTask, task_id)
-                task.details = {**task.details, "phase": "校验中"}
-            info = await probe(temp)
-            if not info.get("streams"):
-                raise ValueError("下载结果未通过媒体检查，临时文件保留")
-            with session() as db:
-                task = db.get(DownloadTask, task_id)
-                if task.state == "cancelled":
-                    return {"cancelled": True}
-                task.details = {**task.details, "media_info": info}
-            os.replace(temp, target)
-        except BaseException:
+            playlist = await prepare_hls(uri, headers, cache, fragments)
+        except OSError as exc:
+            raise ValueError(f"无法写入下载目录，请检查挂载、权限和空间：{exc}") from exc
+        with session() as db:
+            task = db.get(DownloadTask, task_id)
+            task.details = {**task.details, "phase": "封装中"}
+        if stop_state(task_id):
+            return stopped(task_id)
+        cache_size = sum(path.stat().st_size for path in cache.iterdir() if path.is_file())
+        if shutil.disk_usage(target.parent).free < cache_size + 16 * 1024 * 1024:
+            raise ValueError("视频封装空间不足，已保留分片；释放下载目录空间后重试")
+        # All upstream references have been replaced by generated local names.
+        arguments = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file,crypto",
+            "-allowed_extensions", "ALL", "-i", str(playlist), "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-c", "copy", str(temp)]
+        launch = asyncio.create_task(asyncio.create_subprocess_exec(*arguments,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE))
+        try:
+            process = await asyncio.shield(launch)
+        except asyncio.CancelledError:
+            process = await launch
             if process.returncode is None:
                 process.kill()
-                await process.wait()
+            await process.communicate()
             raise
-    with session() as db:
-        task = db.get(DownloadTask, task_id)
-        task.state, task.progress = "completed", 1
-    await register_completed(task_id, [{"path": str(target), "name": task.title, "size": target.stat().st_size}])
-    return {"path": str(target)}
+        communication = asyncio.create_task(process.communicate())
+        try:
+            await asyncio.shield(communication)
+            if process.returncode:
+                raise ValueError("视频封装失败，已保留分片，可重试")
+        finally:
+            if process.returncode is None:
+                process.kill()
+            await communication
+    result = await finish_builtin(task_id, target, temp)
+    if result.get("path") and cache.exists():
+        # This directory contains only this task's generated fragments. Never
+        # recursively remove a configured media or download root.
+        for item in cache.iterdir():
+            if item.is_file() and not item.is_symlink():
+                item.unlink()
+        try:
+            cache.rmdir()
+        except OSError:
+            pass
+    return result
 
 
 async def register_completed(task_id, files):
     files = [item for item in files if checked_path(item["path"]).suffix.lower() in VIDEO_EXTENSIONS]
     with session() as db:
         task = db.get(DownloadTask, task_id)
-        if task.state in {"cancelled", "archived"} or task.details.get("file_ids"):
+        if task.state in {"pausing", "paused", "cancelled", "archived"} or task.details.get("file_ids"):
             return
         if not task.library_id:
             task.state = "completed"

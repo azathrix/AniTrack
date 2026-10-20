@@ -8,34 +8,40 @@ import { Empty, ErrorState, Field, Loading } from "./shared";
 import { Pagination } from "./pagination";
 import { SourceSearch } from "./source-search";
 import { VideoPlayer } from "./video-player";
+import { SourceImport } from "./source-import";
 
 export default function PlaybackPage() {
   const [params] = useSearchParams(), location = useLocation(), navigate = useNavigate();
   const workId = params.get("work") || "", title = params.get("title") || "";
-  const storageKey = `anitrick:watch:${workId || params.get("subject") || title}`;
+  const storageKey = params.get("context")?.startsWith("anitrick:watch:") ? params.get("context")! : `anitrick:watch:${workId || params.get("subject") || title}`;
+  const tmdb = params.get("tmdb") || /^anitrick:watch:tmdb:(?:movie|tv):(\d+)$/.exec(storageKey)?.[1] || "";
   const progress = useQuery({ queryKey: ["watch-progress", storageKey],
-    queryFn: () => api<Row>(`/playback/progress/state?context=${encodeURIComponent(storageKey)}`),
+    queryFn: ({ signal }) => api<Row>(`/playback/progress/state?context=${encodeURIComponent(storageKey)}`, { signal }),
     retry: false, staleTime: 0, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false });
   function back() {
     if (location.state?.returnTo) navigate(-1);
-    else navigate(workId ? "/" : "/discover", { replace: true });
+    else navigate(workId ? "/" : tmdb || storageKey.startsWith("anitrick:watch:vod:") ? "/discover?tab=cinema" : "/discover", { replace: true });
   }
   if (progress.isLoading) return <main className="watch-page"><Loading /></main>;
+  const initialSource = params.get("rule") && params.get("source") ? { mode: "website", source: { rule_id: params.get("rule"), source: params.get("source"), rule_name: params.get("source_name") || "", title, poster: params.get("poster") || "", kind: params.get("kind") || "" } } : undefined;
   const saved = progress.data?.progress;
-  return <WatchScreen key={storageKey} work={{ id: workId, title, subject: params.get("subject") || "", poster: saved?.selection?.poster || "", kind: saved?.selection?.kind || "" }} storageKey={storageKey} savedSelection={saved?.selection} generation={progress.data?.generation || 0} localFallback={!!progress.error} onBack={back} />;
+  return <WatchScreen key={storageKey} work={{ id: workId, title, subject: params.get("subject") || "", tmdb, poster: saved?.selection?.poster || params.get("poster") || "", kind: saved?.selection?.kind || params.get("kind") || "" }} storageKey={storageKey} savedSelection={saved?.selection || initialSource} generation={progress.data?.generation || 0} localFallback={!!progress.error} onBack={back} />;
 }
 
 function WatchScreen({ work, storageKey, savedSelection, generation, localFallback, onBack }: { work: Row; storageKey: string; savedSelection?: Row; generation: number; localFallback: boolean; onBack: () => void }) {
   const lastGeneration = useRef(generation);
-  const workId = work.id;
-  const detail = useQuery({ queryKey: ["work", workId], queryFn: () => api<Row>(`/works/${workId}`), enabled: !!workId });
   const [resume] = useState<Row>(() => {
     if (savedSelection) return savedSelection;
     if (!localFallback) return {};
     try { return JSON.parse(localStorage.getItem(storageKey) || sessionStorage.getItem(storageKey) || "null") || {}; } catch { return {}; }
   });
   const [initialized, setInitialized] = useState(false), [searching, setSearching] = useState(false);
+  const [importIntent, setImportIntent] = useState<"collect" | "download" | null>(null);
   const [source, setSource] = useState<Row | null>(resume.source || null), [mode, setMode] = useState(resume.mode || "local");
+  const binding = useQuery({ queryKey: ["source-binding", source?.rule_id, source?.source],
+    queryFn: ({ signal }) => api<Row | null>(`/resources/binding?rule_id=${encodeURIComponent(source!.rule_id)}&source=${encodeURIComponent(source!.source)}`, { signal }), enabled: !!source });
+  const workId = work.id || binding.data?.work_id || "";
+  const detail = useQuery({ queryKey: ["work", workId], queryFn: ({ signal }) => api<Row>(`/works/${workId}?compact=true`, { signal }), enabled: !!workId });
   const [season, setSeason] = useState(resume.season ?? 1), [road, setRoad] = useState(resume.road ?? 0);
   const [episodeKey, setEpisodeKey] = useState(resume.episodeKey || ""), [page, setPage] = useState(resume.page || 1);
   const [playing, setPlaying] = useState<Row | null>(null), [error, setError] = useState(""), [resolving, setResolving] = useState(false), [retry, setRetry] = useState(0);
@@ -62,7 +68,7 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
     setInitialized(true);
   }, [initialized, workId, detail.data, resume]);
   const roads = useQuery({ queryKey: ["playback-roads", source?.rule_id, source?.source],
-    queryFn: () => api<Row[]>(`/rules/${source!.rule_id}/chapters?source=${encodeURIComponent(source!.source)}`), enabled: !!source && mode === "website" });
+    queryFn: ({ signal }) => api<Row[]>(`/rules/${source!.rule_id}/chapters?source=${encodeURIComponent(source!.source)}`, { signal }), enabled: !!source && mode === "website" });
   const episodes: Row[] = mode === "local" ? files.filter(f => (f.season ?? 1) === season).map(f => ({ ...f, title: f.episode != null ? `第 ${f.episode}${f.episode_end ? `–${f.episode_end}` : ""} 集` : f.path.split(/[\\/]/).pop() })) : roads.data?.[road]?.episodes || [];
   const episode = Math.max(0, episodes.findIndex(item => (item.id || item.url) === episodeKey));
   const selected = episodes[episode], currentPage = Math.min(page, Math.max(1, Math.ceil(episodes.length / 20)));
@@ -71,7 +77,7 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
     try { localStorage.setItem(storageKey, JSON.stringify({ mode, source, season, road, episodeKey: selected?.id || selected?.url || episodeKey, page })); } catch { /* Server progress remains available. */ }
   }, [initialized, storageKey, mode, source, season, road, episodeKey, page, selected?.id, selected?.url]);
   const selection = !initialized || searching || !selected ? "" : JSON.stringify(mode === "local" ? { file: selected.id } : {
-    rule_id: source!.rule_id, source: source!.source, road, road_name: roads.data?.[road]?.name, episode, episode_url: selected.url,
+    rule_id: source!.rule_id, source: source!.source, road, road_name: roads.data?.[road]?.name, episode, episode_url: selected.url, episode_id: selected.id || "",
   });
   useEffect(() => {
     let active = true, sessionId = "";
@@ -88,7 +94,7 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
       if (input.file) { setPlaying({ url: `/api/v1/playback/files/${input.file}`, type: "auto", key: input.file }); setResolving(false); }
       else post<Row>("/playback/resolve", input).then(result => {
         sessionId = result.session_id;
-        if (active) setPlaying({ ...result, key: `${input.rule_id}:${input.episode_url}` });
+        if (active) setPlaying({ ...result, key: `${input.rule_id}:${input.episode_id || input.episode_url}` });
         else release();
       }).catch(e => { if (active) setError(e.message); }).finally(() => { if (active) setResolving(false); });
     }
@@ -101,9 +107,10 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
     <header className="watch-header">
       <Button variant="ghost" onClick={onBack}><ArrowLeft size={19} />返回</Button>
       <h1>{title}</h1>
+      {mode === "website" && source && !searching && <div className="toolbar-actions">{!workId && <Button variant="outline" onClick={() => setImportIntent("collect")}>录入</Button>}<Button variant="outline" onClick={() => setImportIntent("download")}>下载</Button></div>}
       {searching && (source || files.length > 0) && <Button variant="outline" onClick={() => { if (!source) setMode("local"); setSearching(false); }}>返回播放</Button>}
     </header>
-    {detail.error && !initialized ? <div className="watch-message"><ErrorState error={detail.error} retry={() => detail.refetch()} /></div> : !initialized ? <div className="watch-message"><Loading /></div> : searching ? <section className="watch-search"><h2>选择来源</h2><SourceSearch title={title === "播放" ? "" : title} onSelect={pick} /></section> : <div className="watch-layout">
+    {detail.error && !initialized ? <div className="watch-message"><ErrorState error={detail.error} retry={() => detail.refetch()} /></div> : !initialized ? <div className="watch-message"><Loading /></div> : searching ? <section className="watch-search"><h2>选择来源</h2><SourceSearch title={title === "播放" ? "" : title} scope={work.tmdb || storageKey.startsWith("anitrick:watch:vod:") ? "vod" : "website"} onSelect={pick} /></section> : <div className="watch-layout">
       <section className="watch-main" aria-label="播放">
         <div className="watch-stage">
           {playing ? <VideoPlayer url={playing.url} type={playing.type} storageKey={playing.key} contextKey={storageKey}
@@ -127,5 +134,9 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
         <Pagination page={currentPage} total={episodes.length} onChange={setPage} />
       </aside>
     </div>}
+    {importIntent && source && <SourceImport source={{ ...source, work_id: workId || source.work_id, kind: detail.data?.kind || work.kind || source.kind,
+      metadata_identity: work.tmdb ? { provider: "tmdb", external_id: work.tmdb, title } : work.subject ? { provider: "bangumi", external_id: work.subject, title } : undefined,
+      title, road, requested_episode_id: selected?.id || selected?.url, target_season: binding.data?.target_season ?? season,
+      library_id: binding.data?.library_id || detail.data?.library_id }} intent={importIntent} onClose={() => setImportIntent(null)} />}
   </main>;
 }

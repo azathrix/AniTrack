@@ -123,17 +123,42 @@ def submit(data: Selection):
 
 
 @router.get("/tasks")
-def list_tasks(work_id: str | None = None):
+def list_tasks(work_id: str | None = None, page: int = 0, status: str = "", season_pages: str = "{}"):
     with session() as db:
-        jobs = db.scalars(select(Job).where(Job.kind == "upscale").order_by(Job.created_at.desc()))
-        files = {f.id: f for f in db.scalars(select(MediaFile))}
-        works = {w.id: w.title for w in db.scalars(select(Work))}
-        return [{"id": j.id, "state": j.state, "progress": j.progress, "message": j.message,
+        from .pagination import task_page
+        if page < 0:
+            raise ValueError("页码无效")
+        query = task_query(status)
+        if work_id:
+            query = query.where(Job.payload["work_id"].as_string() == work_id)
+        pagination = None
+        if page:
+            query, pagination = task_page(db, query, Job, Job.payload["work_id"].as_string(), MediaFile.season, page, season_pages)
+        jobs = list(db.scalars(query))
+        files = {f.id: f for f in db.scalars(select(MediaFile).where(MediaFile.id.in_([j.payload.get("file_id") for j in jobs])))}
+        works = {w.id: w.title for w in db.scalars(select(Work).where(Work.id.in_([j.payload.get("work_id") for j in jobs])))}
+        items = [{"id": j.id, "state": j.state, "progress": j.progress, "message": j.message,
             "work_id": j.payload.get("work_id"), "work_title": works.get(j.payload.get("work_id"), ""),
             "season": files[j.payload.get("file_id")].season if j.payload.get("file_id") in files else None,
             "file_id": j.payload.get("file_id"), "name": Path(j.payload["path"]).name,
             "height": j.payload["height"], "cancel_requested": j.payload.get("cancel_requested", False)}
             for j in jobs if not j.payload.get("hidden") and (not work_id or j.payload.get("work_id") == work_id)]
+        return {"items": items, **pagination} if pagination else items
+
+
+
+def task_query(status=""):
+    query = select(Job).outerjoin(MediaFile, MediaFile.id == Job.payload["file_id"].as_string()).where(
+        Job.kind == "upscale", Job.payload["hidden"].as_boolean().is_not(True)).order_by(Job.created_at.desc(), Job.id.desc())
+    return query.where(Job.state == status) if status else query
+
+
+
+@router.get("/tasks/selection")
+def select_tasks(work_id: str, season: str = "", status: str = ""):
+    from .pagination import task_selection
+    with session() as db:
+        return task_selection(db, task_query(status), Job, Job.payload["work_id"].as_string(), MediaFile.season, work_id, season)
 
 
 @router.post("/tasks/{identity}/cleanup")

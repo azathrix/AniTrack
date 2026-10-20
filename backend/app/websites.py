@@ -5,11 +5,12 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+from sqlalchemy.orm import load_only
 
 from .db import get_setting, session, set_setting
 from .media import parse_name
 from .models import DownloadTask, Episode, EpisodeMapping, Library, MediaFile, Rule, Season, Subscription, Work, now
-from .resources import KazumiProvider
+from .resources import resource_provider
 from .schemas import DownloadInput, WebsiteInput
 
 
@@ -54,12 +55,25 @@ async def website_snapshot(data: WebsiteInput):
             EpisodeMapping.season == data.season))}
         mapping.update({m.source_episode: (m.season, m.episode) for m in db.scalars(select(EpisodeMapping).where(
             EpisodeMapping.work_id == work.id, EpisodeMapping.source == mapping_source(data)))})
-    roads = await KazumiProvider(rule.document).chapters(data.source)
+    roads = await resource_provider(rule.document).chapters(data.source)
     if data.road >= len(roads):
         raise ValueError("原播放线路不存在，请重新绑定")
     road = roads[data.road]
     if data.road_name and data.road_name != road["name"]:
         raise ValueError("播放线路已变化，请重新绑定")
+    if work.kind == "movie":
+        entries = [{"id": str(index), "title": entry["title"], "url": entry["url"],
+            "source_id": entry.get("id", ""), "source_episode": None, "season": None, "episode": None,
+            "state": "unmapped" if re.search(r"预告|預告|花絮|先导|先導|trailer|teaser|\bPV\b|\bCM\b", entry["title"], re.I) else "missing",
+            "reason": ""} for index, entry in enumerate(road["episodes"])]
+        main = [entry for entry in entries if entry["state"] == "missing"]
+        multipart = len(main) > 1 and any(re.search(r"上[部集篇]|下[部集篇]|\b(?:part|cd)\s*\d", entry["title"], re.I) for entry in main)
+        for entry in entries:
+            if entry["state"] == "unmapped":
+                entry["reason"] = "预告或花絮，不自动下载"
+            elif multipart:
+                entry.update(state="unmapped", reason="电影包含多个条目，请选择其他线路")
+        return {"road_name": road["name"], "entries": entries}
     entries, seen = [], set()
     for index, source in enumerate(road["episodes"]):
         parsed = parse_name(source["title"])
@@ -85,7 +99,7 @@ async def website_snapshot(data: WebsiteInput):
             reason = reason or "与另一条目对应同一集"
         if not reason:
             seen.add(target_episode)
-        entries.append({"id": str(index), "title": source["title"], "url": source["url"], "source_episode": number,
+        entries.append({"id": str(index), "title": source["title"], "url": source["url"], "source_id": source.get("id", ""), "source_episode": number,
             "season": target_season, "episode": target_episode, "state": "unmapped" if reason else "missing", "reason": reason})
     if not any(e["state"] == "missing" for e in entries):
         # Completion can still expose unknown titles for manual mapping. Creating
@@ -94,25 +108,30 @@ async def website_snapshot(data: WebsiteInput):
     return {"road_name": road["name"], "entries": entries}
 
 
-def availability(db, data, entries):
-    files = list(db.scalars(select(MediaFile).where(MediaFile.work_id == data.work_id, MediaFile.state != "missing")))
-    tasks = list(db.scalars(select(DownloadTask).where(DownloadTask.work_id == data.work_id)))
+def availability(db, data, entries, *, recover=False):
+    from .transfers import recoverable
+    movie = db.get(Work, data.work_id).kind == "movie"
+    files = list(db.scalars(select(MediaFile).options(load_only(MediaFile.id, MediaFile.season,
+        MediaFile.episode, MediaFile.episode_end)).where(MediaFile.work_id == data.work_id, MediaFile.state != "missing")))
+    tasks = [t for t in db.scalars(select(DownloadTask).where(DownloadTask.work_id == data.work_id))
+             if not (recover and recoverable(t))]
     result = []
     for item in entries:
         item = dict(item)
         if item["state"] == "missing":
             n = item["episode"]
-            if any(f.season == data.season and f.episode is not None and f.episode <= n <= (f.episode_end or f.episode) for f in files):
+            if (movie and files) or (not movie and any(f.season == data.season and f.episode is not None and f.episode <= n <= (f.episode_end or f.episode) for f in files)):
                 item.update(state="collected", reason="已收录")
-            elif existing := next((t for t in tasks if t.season == data.season and t.episode == n), None):
+            elif existing := next((t for t in tasks if movie or (t.season == data.season and t.episode == n)), None):
                 item.update(state=existing.state, task_id=existing.id, reason="已有下载记录；失败或取消的任务请在下载页重试")
         result.append(item)
     return result
 
 
 def enqueue_website_episode(db, data, item, origin="resource"):
-    from .transfers import enqueue_download
     work, _, rule = validate_target(db, data)
+    if work.kind == "movie":
+        return enqueue_source_download(db, data, item, work, origin)
     season = db.scalar(select(Season).where(Season.work_id == work.id, Season.number == data.season))
     if not season:
         db.add(Season(work_id=work.id, number=data.season, title=f"第 {data.season} 季"))
@@ -133,9 +152,19 @@ def enqueue_website_episode(db, data, item, origin="resource"):
             db.add(mapping)
         mapping.season, mapping.episode = data.season, item["episode"]
     db.flush()
-    return enqueue_download(db, DownloadInput(origin=origin, work_id=work.id, library_id=data.library_id,
-        season=data.season, episode=item["episode"], title=f"{work.title} · {item['title']}", uri=item["url"],
-        resource_type="page", rule_id=rule.id, builtin=True))
+    return enqueue_source_download(db, data, item, work, origin)
+
+
+def enqueue_source_download(db, data, item, work, origin):
+    from .transfers import enqueue_download
+    task, created = enqueue_download(db, DownloadInput(origin=origin, work_id=work.id, library_id=data.library_id,
+        season=data.season if work.kind == "tv" else None, episode=item["episode"],
+        title=work.title if work.kind == "movie" else f"{work.title} · {item['title']}", uri=item["url"],
+        resource_type="page", rule_id=data.rule_id, builtin=True), recover=origin == "resource")
+    if created:
+        task.details = {**task.details, "source_selection": {"source": data.source, "road": data.road,
+            "road_name": data.road_name, "episode_id": item.get("source_id", ""), "title": item["title"]}}
+    return task, created
 
 
 def binding_from(data, snapshot):

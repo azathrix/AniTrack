@@ -5,7 +5,7 @@ test("失败超分可以取消、单项清理和批量清理", async ({ page }, 
   await authenticate(page);
   let rows = Array.from({ length: 3 }, (_, n) => ({ id: `failed-${n}`, work_id: "work", work_title: "测试番剧", season: 1, name: `第 ${n + 1} 集`, state: "failed", progress: 0, height: 1080, message: "节点处理失败" }));
   const actions: string[] = [];
-  await page.route("**/api/v1/upscale/tasks", route => route.fulfill({ json: rows }));
+  await page.route(/\/api\/v1\/upscale\/tasks(?:\?.*)?$/, route => route.fulfill({ json: rows }));
   await page.route("**/api/v1/upscale/tasks/*/*", route => {
     const parts = new URL(route.request().url()).pathname.split("/");
     const action = parts.pop()!, id = parts.pop()!;

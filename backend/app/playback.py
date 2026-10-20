@@ -14,7 +14,7 @@ from .media import VIDEO_EXTENSIONS
 from .models import MediaFile, Rule
 from .network import client, http_url
 from .paths import checked_path
-from .resources import KazumiProvider
+from .resources import resource_provider
 from .security import require_admin
 
 router = APIRouter(prefix="/api/v1/playback", dependencies=[Depends(require_admin)])
@@ -29,6 +29,7 @@ class PlaybackInput(BaseModel):
     episode: int = Field(ge=0)
     road_name: str = ""
     episode_url: str = Field(default="", max_length=4096)
+    episode_id: str = Field(default="", max_length=128)
 
 
 def prune():
@@ -74,7 +75,7 @@ async def resolve(data: PlaybackInput):
     async with resolve_slots:
         try:
             async with asyncio.timeout(95):
-                provider = KazumiProvider(document)
+                provider = resource_provider(document)
                 roads = await provider.chapters(http_url(data.source))
                 if data.road >= len(roads):
                     raise ValueError("线路或剧集已变化，请重新选择")
@@ -82,7 +83,10 @@ async def resolve(data: PlaybackInput):
                 if data.road_name and road["name"] != data.road_name:
                     raise ValueError("线路已变化，请重新选择")
                 episodes = road["episodes"]
-                episode = next((item for item in episodes if item["url"] == data.episode_url), None) if data.episode_url else (episodes[data.episode] if data.episode < len(episodes) else None)
+                if data.episode_id:
+                    episode = next((item for item in episodes if item.get("id") == data.episode_id), None)
+                else:
+                    episode = next((item for item in episodes if item["url"] == data.episode_url), None) if data.episode_url else (episodes[data.episode] if data.episode < len(episodes) else None)
                 if not episode:
                     raise ValueError("剧集已变化，请重新选择")
                 media = await provider.resolve(episode["url"])

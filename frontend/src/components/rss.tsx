@@ -8,13 +8,13 @@ import { Pagination } from "./pagination";
 import { MatchDialog } from "./dialogs";
 
 export function RssSubscriptions() {
-  const query = useQuery({ queryKey: ["rss-feeds"], queryFn: () => api<Row[]>("/rss/feeds"), refetchInterval: 10000 });
-  const pending = useQuery({ queryKey: ["rss-entries"], queryFn: () => api<Row[]>("/rss/entries"), refetchInterval: 10000 });
-  const { data: libraries = [] } = useQuery({ queryKey: ["libraries"], queryFn: () => api<Row[]>("/libraries") });
-  const { data: downloaders = [] } = useQuery({ queryKey: ["downloaders"], queryFn: () => api<Row[]>("/downloaders") });
-  const { data: works = [] } = useQuery({ queryKey: ["works"], queryFn: () => api<Row[]>("/works") });
+  const query = useQuery({ queryKey: ["rss-feeds"], queryFn: ({ signal }) => api<Row[]>("/rss/feeds", { signal }), refetchInterval: 10000 });
+  const pending = useQuery({ queryKey: ["rss-entries"], queryFn: ({ signal }) => api<Row[]>("/rss/entries", { signal }), refetchInterval: 10000 });
+  const { data: libraries = [] } = useQuery({ queryKey: ["libraries"], queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }) });
+  const { data: downloaders = [] } = useQuery({ queryKey: ["downloaders"], queryFn: ({ signal }) => api<Row[]>("/downloaders", { signal }) });
+  const { data: works = [] } = useQuery({ queryKey: ["works"], queryFn: ({ signal }) => api<Row[]>("/works", { signal }) });
   const [form, setForm] = useState<Row | null>(null), [entry, setEntry] = useState<Row | null>(null), [page, setPage] = useState(1), [tab, setTab] = useState("feeds");
-  const { run, busy } = useAction();
+  const { run, busy } = useAction(["rss-feeds", "rss-entries", "downloads", "summary", "works"]);
   const [createWork, setCreateWork] = useState(false);
   const rows = tab === "feeds" ? query.data || [] : pending.data || [];
   return <section><div className="section-toolbar"><div className="tabs"><button className={tab === "feeds" ? "active" : ""} onClick={() => { setTab("feeds"); setPage(1); }}>订阅</button><button className={tab === "entries" ? "active" : ""} onClick={() => { setTab("entries"); setPage(1); }}>待处理 {pending.data?.length || ""}</button></div><Button onClick={() => setForm({ name: "", url: "", automatic: true, library_id: "", downloader_id: "", include: "", exclude: "" })}>添加 RSS</Button></div>

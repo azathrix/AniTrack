@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from sqlalchemy import select
+from sqlalchemy.orm import load_only
 
 from .db import set_setting
 from .models import Job, MediaFile, OrganizationPlan, Setting, Work, now
@@ -10,10 +11,12 @@ from .models import Job, MediaFile, OrganizationPlan, Setting, Work, now
 HIDDEN_PREFIX = "organization_history_hidden:"
 
 
-def plan_jobs(db):
+def plan_jobs(db, *, summary=False):
     result = {}
-    for job in db.scalars(select(Job).where(Job.kind.in_(["organize", "archive"]))
-            .order_by(Job.created_at.desc())):
+    query = select(Job).where(Job.kind.in_(["organize", "archive"])).order_by(Job.created_at.desc())
+    if summary:
+        query = query.options(load_only(Job.id, Job.kind, Job.state, Job.payload, Job.message))
+    for job in db.scalars(query):
         identity = job.payload.get("plan_id")
         if identity:
             result.setdefault(identity, job)
@@ -23,7 +26,7 @@ def plan_jobs(db):
 def history_entries(db):
     hidden = set(db.scalars(select(Setting.key).where(Setting.key.startswith(HIDDEN_PREFIX))))
     works = {work.id: work for work in db.scalars(select(Work))}
-    files = {media.id: media for media in db.scalars(select(MediaFile))}
+    files = {media.id: media for media in db.scalars(select(MediaFile).options(load_only(MediaFile.id, MediaFile.work_id, MediaFile.path)))}
     jobs = plan_jobs(db)
     result = []
     for plan in db.scalars(select(OrganizationPlan).order_by(OrganizationPlan.created_at.desc())):

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import type { Row } from "../api";
+import type { Row, WorkPage } from "../api";
 import { Badge, CheckBox, Poster } from "./shared";
 import { Button } from "./ui/button";
 import { bytes, date } from "../lib/utils";
@@ -14,6 +14,7 @@ export function OrganizationGroups({
   onRetry,
   history = false,
   busy = false,
+  pagination,
 }: {
   files: Row[];
   selection: string[];
@@ -23,6 +24,7 @@ export function OrganizationGroups({
   onRetry?: (jobId: string) => void;
   history?: boolean;
   busy?: boolean;
+  pagination?: WorkPage & { onChange: (page: number) => void };
 }) {
   const [closedWorks, setClosedWorks] = useState<Set<string>>(new Set());
   const [openSeasons, setOpenSeasons] = useState<Record<string, boolean>>({});
@@ -58,11 +60,12 @@ export function OrganizationGroups({
   }
   const works = [...grouped.entries()].sort((a, b) =>
     a[1][0].work_title.localeCompare(b[1][0].work_title, "zh-CN"));
-  const workPages = Math.max(1, Math.ceil(works.length / 5));
-  const currentWorkPage = Math.min(workPage, workPages);
+  const workPages = Math.max(1, Math.ceil((pagination?.total_works ?? works.length) / 5));
+  const currentWorkPage = pagination?.page || Math.min(workPage, workPages);
+  const changeWorkPage = pagination?.onChange || setWorkPage;
   return (
     <div className="organization-groups">
-      {works.slice((currentWorkPage - 1) * 5, currentWorkPage * 5)
+      {(pagination ? works : works.slice((currentWorkPage - 1) * 5, currentWorkPage * 5))
         .map(([key, rows]) => {
           const first = rows[0],
             title = first.work_title;
@@ -275,9 +278,9 @@ export function OrganizationGroups({
           );
         })}
       {workPages > 1 && <nav className="organization-pagination" aria-label="作品分页">
-        <Button size="sm" variant="outline" disabled={currentWorkPage === 1} onClick={() => setWorkPage(currentWorkPage - 1)}>上一页</Button>
-        <span>{currentWorkPage} / {workPages} · {works.length} 部作品</span>
-        <Button size="sm" variant="outline" disabled={currentWorkPage === workPages} onClick={() => setWorkPage(currentWorkPage + 1)}>下一页</Button>
+        <Button size="sm" variant="outline" disabled={currentWorkPage === 1} onClick={() => changeWorkPage(currentWorkPage - 1)}>上一页</Button>
+        <span>{currentWorkPage} / {workPages} · {pagination?.total_works ?? works.length} 部作品</span>
+        <Button size="sm" variant="outline" disabled={currentWorkPage === workPages} onClick={() => changeWorkPage(currentWorkPage + 1)}>下一页</Button>
       </nav>}
     </div>
   );

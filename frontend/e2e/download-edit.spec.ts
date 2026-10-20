@@ -1,6 +1,41 @@
 import { test, expect } from "@playwright/test";
 import { authenticate } from "./auth";
 
+test("下载详情显示原始来源，重试后刷新状态", async ({ page }, info) => {
+  await authenticate(page);
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const source = { name: "测试来源", road: "线路 2", episode: "第24集", is_page: true,
+    url: "https://source.example/vodplay/34711-1-23.html", work_url: "https://source.example/voddetail/34711.html" };
+  let task = { id: "source-detail", title: "测试作品 · 第24集", state: "failed", progress: 0,
+    work_id: "source-work", work_title: "测试作品", season: 1, episode: 24, can_cleanup: true,
+    error: "未找到可下载的媒体地址", details: { builtin: true, resource_type: "page" } };
+  await page.route(/\/api\/v1\/downloads(?:\?.*)?$/, route => route.fulfill({ json: [task] }));
+  await page.route("**/api/v1/downloads/source-detail", route => route.fulfill({ json: { ...task, source_info: source } }));
+  await page.route("**/api/v1/downloads/source-detail/action", async route => {
+    expect(route.request().postDataJSON()).toEqual({ action: "retry" });
+    task = { ...task, state: "queued", error: "", can_cleanup: false };
+    await route.fulfill({ json: { id: "retry-job" } });
+  });
+  await page.goto("/downloads");
+  await page.getByRole("button", { name: task.title, exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "下载详情", exact: true });
+  await expect(dialog.getByText(source.name, { exact: true })).toBeVisible();
+  await expect(dialog.getByText("线路 2 · 第24集", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("link", { name: source.url, exact: true })).toHaveAttribute("href", source.url);
+  await expect(dialog.getByRole("link", { name: source.work_url, exact: true })).toHaveAttribute("href", source.work_url);
+  await expect(dialog.getByText("暂停后可调整下载文件")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "清理任务", exact: true })).toBeVisible();
+  await page.screenshot({ path: `test-results/${info.project.name}-download-source.png`, fullPage: true });
+  expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+  await dialog.getByRole("button", { name: "重试", exact: true }).click();
+  await expect(dialog.getByText("排队中", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("未找到可下载的媒体地址", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "清理任务", exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "重试", exact: true })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("种子目录预选、空选择拦截、取消不创建下载", async ({ page }) => {
   await authenticate(page);
   const before = await (await page.request.get("/api/v1/downloads")).json();

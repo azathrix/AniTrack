@@ -1,3 +1,7 @@
+import base64
+import json
+from urllib.parse import quote
+
 import httpx
 import pytest
 import respx
@@ -6,7 +10,7 @@ from sqlalchemy import select
 from app.db import session
 from app.downloaders import adapter
 from app.models import Downloader, Feed, Resource
-from app.resources import KazumiProvider, refresh_feed, resolve_media, validate_rule
+from app.resources import KazumiProvider, player_media_url, refresh_feed, resolve_media, validate_rule
 from app.security import encrypt
 
 
@@ -175,3 +179,66 @@ async def test_resolve_hls_and_missing_browser(client):
 def test_unsupported_rule_is_not_silently_imported():
     with pytest.raises(ValueError, match="模式"):
         validate_rule({"name": "bad", "baseURL": "https://source.test", "searchMode": "javascript"})
+
+
+@pytest.mark.parametrize("encoding", [0, 1, 2, "2"])
+@respx.mock
+async def test_encoded_player_url_uses_selected_media_without_browser(client, encoding):
+    url = "https://cdn.test/%E7%AC%AC24%E9%9B%86.mp4?key=a%2Fb"
+    encoded = quote(url, safe="") if str(encoding) in {"1", "2"} else url
+    if str(encoding) == "2":
+        encoded = base64.b64encode(encoded.encode()).decode()
+    body = "var player_aaaa=" + json.dumps({"flag": "play", "encrypt": encoding, "url": encoded,
+        "url_next": "https://cdn.test/next.mp4"}) + "; var ad='https://cdn.test/ad.mp4';"
+    respx.get("https://source.test/play").respond(200, text=body)
+    result = await resolve_media("https://source.test/play", {"User-Agent": "fixture"})
+    assert result == {"url": url, "type": "http", "headers": {"User-Agent": "fixture", "Referer": "https://source.test/play"}}
+
+
+@pytest.mark.parametrize("player", [
+    {"flag": "play", "encrypt": 2, "url": "not base64!"},
+    {"flag": "play", "encrypt": 9, "url": "https://cdn.test/a.mp4"},
+    {"flag": "advert", "encrypt": 0, "url": "https://cdn.test/ad.mp4"},
+    {"flag": "play", "encrypt": 0, "url": "file:///etc/passwd.mp4"},
+    {"flag": "play", "encrypt": 0, "url_next": "https://cdn.test/next.mp4"},
+    {"flag": "play", "encrypt": 0, "url": "https://cdn.test/player"},
+])
+def test_player_config_never_evaluates_js_or_uses_next_episode(player):
+    assert player_media_url("var player_aaaa=" + json.dumps(player)) is None
+    assert player_media_url("var player_aaaa={url: getSecret()}") is None
+
+
+@pytest.mark.parametrize("status, payload, expected", [
+    (422, {"detail": "未找到可下载的媒体地址；来源可能需要交互或已失效"}, "未找到可下载"),
+    (422, {"detail": [{"loc": ["body", "headers"], "input": "private-cookie"}]}, "解析接口不兼容"),
+    (401, {"detail": "credentials"}, "共享密钥"),
+    (503, {"detail": "请配置至少 32 位 RESOLVER_TOKEN"}, "RESOLVER_TOKEN"),
+    (502, {}, "HTTP 502"),
+    (200, {}, "有效的媒体地址"),
+])
+@respx.mock
+async def test_browser_resolver_errors_are_actionable_without_validation_secrets(client, monkeypatch, status, payload, expected):
+    from app.config import settings
+    monkeypatch.setenv("ANITRICK_RESOLVER_URL", "http://resolver:8090")
+    settings.cache_clear()
+    respx.get("https://source.test/play").respond(200, text="<html>javascript player</html>")
+    respx.post("http://resolver:8090/resolve").respond(status, json=payload)
+    with pytest.raises(ValueError, match=expected) as result:
+        await resolve_media("https://source.test/play")
+    assert "private-cookie" not in str(result.value)
+    assert "developer.mozilla.org" not in str(result.value)
+
+
+@pytest.mark.parametrize("error, expected", [
+    (httpx.ReadTimeout("resolver timed out"), "网页解析超时"),
+    (httpx.ConnectError("resolver is offline"), "无法连接网页解析服务"),
+])
+@respx.mock
+async def test_browser_resolver_connection_errors(client, monkeypatch, error, expected):
+    from app.config import settings
+    monkeypatch.setenv("ANITRICK_RESOLVER_URL", "http://resolver:8090")
+    settings.cache_clear()
+    respx.get("https://source.test/play").respond(200, text="<html>javascript player</html>")
+    respx.post("http://resolver:8090/resolve").mock(side_effect=error)
+    with pytest.raises(ValueError, match=expected):
+        await resolve_media("https://source.test/play")

@@ -67,7 +67,7 @@ async def test_legacy_first_check_only_sets_baseline_and_mapping_survives(client
         identity = item.id
     snapshot = chapters(3, 2, 1)
     snapshot[0]["episodes"].append({"title": "终章", "url": "https://site.test/end"})
-    with patch("app.websites.KazumiProvider.chapters", new=AsyncMock(return_value=snapshot)):
+    with patch("app.resources.KazumiProvider.chapters", new=AsyncMock(return_value=snapshot)):
         mapped = await website_snapshot(WebsiteInput(**data))
         assert mapped["entries"][-1]["episode"] == 9 and mapped["entries"][-1]["state"] == "missing"
         assert (await check_website(identity))["baseline_initialized"]
@@ -123,7 +123,7 @@ async def test_http_invalid_media_never_becomes_final_file(client, environment):
         identity = task.id
     respx.get("https://cdn/video.mp4").mock(return_value=httpx.Response(200, content=b"NOT VIDEO"))
     with patch("app.transfers.shutil.which", return_value="ffprobe"), patch("app.transfers.probe", new=AsyncMock(return_value={})):
-        with pytest.raises(ValueError, match="不是有效媒体"):
+        with pytest.raises(ValueError, match="下载结果未通过媒体检查，临时文件保留"):
             await download_http(identity, "https://cdn/video.mp4", {}, lambda *_: None)
     assert not (environment / "media" / f"{identity}.mp4").exists()
     with db.session() as session:
@@ -180,10 +180,10 @@ async def test_unknown_snapshot_cannot_create_follow_and_line_identity_change_bl
     body = {"kind": "kazumi", "work_id": data["work_id"], "library_id": data["library_id"],
         "binding": {k: v for k, v in data.items() if k not in {"work_id", "library_id", "season"}}}
     unknown = [{"name": "主线", "episodes": [{"title": "预告", "url": "https://site/pv"}]}]
-    with patch("app.websites.KazumiProvider.chapters", new=AsyncMock(return_value=unknown)):
+    with patch("app.resources.KazumiProvider.chapters", new=AsyncMock(return_value=unknown)):
         assert client.post("/api/v1/subscriptions", json=body).status_code == 400
     snapshot = AsyncMock(return_value=chapters(1, 2))
-    with patch("app.websites.KazumiProvider.chapters", new=snapshot):
+    with patch("app.resources.KazumiProvider.chapters", new=snapshot):
         item = client.post("/api/v1/subscriptions", json=body).json()
         changed = chapters(1, 2, 3)
         for entry in changed[0]["episodes"]:

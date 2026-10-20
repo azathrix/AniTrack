@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import time
 from datetime import date
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Protocol
 
@@ -14,6 +15,32 @@ from .models import Episode, ExternalIdentity, Season, Work
 from .network import client, provider_config
 
 force_refresh = ContextVar("metadata_force_refresh", default=False)
+request_clients = ContextVar("metadata_request_clients", default=None)
+
+
+@asynccontextmanager
+async def metadata_requests():
+    # Share connections only within this detail request. A fully cached detail
+    # opens no client, and separate requests/event loops never share a pool.
+    clients = []
+    token = request_clients.set(clients)
+    try:
+        yield
+    finally:
+        request_clients.reset(token)
+        for http in clients:
+            await http.aclose()
+
+
+async def gather_metadata(*requests):
+    tasks = [asyncio.create_task(request) for request in requests]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class MetadataProvider(Protocol):
@@ -21,18 +48,34 @@ class MetadataProvider(Protocol):
     async def detail(self, identity: str, kind: str) -> dict: ...
 
 
+def read_metadata_cache(key):
+    with session() as db:
+        return get_setting(db, key)
+
+
+def write_metadata_cache(key, data):
+    # Reserve the writer before reading the cache row: parallel seasons can
+    # finish together, and download progress uses the same SQLite database.
+    with session(immediate=True) as db:
+        set_setting(db, key, {"expires": time.time() + 3600, "data": data})
+
+
 async def cached_request(url, *, method="GET", params=None, body=None, headers=None):
     key = "cache:" + hashlib.sha256(repr((url, method, params, body)).encode()).hexdigest()
-    with session() as db:
-        cached = get_setting(db, key)
-        if not force_refresh.get() and cached.get("expires", 0) > time.time():
-            return cached["data"]
-    async with client() as http:
-        response = await http.request(method, url, params=params, json=body, headers=headers)
-        response.raise_for_status()
-        data = response.json()
-    with session() as db:
-        set_setting(db, key, {"expires": time.time() + 3600, "data": data})
+    cached = await asyncio.to_thread(read_metadata_cache, key)
+    if not force_refresh.get() and cached.get("expires", 0) > time.time():
+        return cached["data"]
+    clients = request_clients.get()
+    if clients is None:
+        async with client() as http:
+            response = await http.request(method, url, params=params, json=body, headers=headers)
+    else:
+        if not clients:
+            clients.append(client())
+        response = await clients[0].request(method, url, params=params, json=body, headers=headers)
+    response.raise_for_status()
+    data = response.json()
+    await asyncio.to_thread(write_metadata_cache, key, data)
     return data
 
 
@@ -58,7 +101,16 @@ class TMDB:
         data = await self.request(f"/search/{kind}", query=query)
         return [self.normalize(row, kind) for row in data.get("results", [])]
 
+    async def popular(self, kind, page=1):
+        data = await self.request(f"/{kind}/popular", page=page)
+        return {"items": [self.normalize(row, kind) for row in data.get("results", [])],
+                "has_more": page < min(int(data.get("total_pages") or 1), 100)}
+
     async def detail(self, identity, kind="tv"):
+        async with metadata_requests():
+            return await self._detail(identity, kind)
+
+    async def _detail(self, identity, kind):
         if not str(identity).isdigit() or kind not in {"tv", "movie"}:
             raise ValueError("TMDB ID 或媒体类型不正确")
         data = await self.request(f"/{kind}/{identity}", append_to_response="external_ids")
@@ -75,7 +127,7 @@ class TMDB:
             async def fetch_season(season):
                 async with semaphore:
                     return await self.request(f"/tv/{identity}/season/{season['season_number']}")
-            seasons = await asyncio.gather(*(fetch_season(s) for s in data.get("seasons", [])))
+            seasons = await gather_metadata(*(fetch_season(s) for s in data.get("seasons", [])))
             for season in seasons:
                 result["seasons"].append({"number": season["season_number"], "title": season.get("name", ""),
                     "external_ids": {"tmdb": str(season["id"])}, "poster": "https://image.tmdb.org/t/p/w500" + season["poster_path"] if season.get("poster_path") else ""})
@@ -116,6 +168,10 @@ class Bangumi:
         return [self.normalize(row) for row in data.get("data", [])]
 
     async def detail(self, identity, kind="tv"):
+        async with metadata_requests():
+            return await self._detail(identity, kind)
+
+    async def _detail(self, identity, kind):
         if not str(identity).isdigit():
             raise ValueError("Bangumi ID 应为数字")
         data = await self.request(f"/v0/subjects/{identity}")
@@ -125,22 +181,28 @@ class Bangumi:
         result["external_ids"] = {"bangumi": str(identity)}
         result["seasons"], result["episodes"] = [], []
         # Bangumi's subject/episode structure is preserved separately, never silently treated as TMDB season 1.
-        episodes, offset = [], 0
-        while True:
-            page = await self.request("/v0/episodes", params={"subject_id": identity, "limit": 100, "offset": offset})
-            episodes.extend(page.get("data", []))
-            offset += len(page.get("data", []))
-            if not page.get("data") or offset >= page.get("total", offset):
-                break
+        async def fetch_episodes():
+            episodes, offset = [], 0
+            while True:
+                page = await self.request("/v0/episodes", params={"subject_id": identity, "limit": 100, "offset": offset})
+                episodes.extend(page.get("data", []))
+                offset += len(page.get("data", []))
+                if not page.get("data") or offset >= page.get("total", offset):
+                    return episodes
+
+        async def fetch_related():
+            try:
+                related = await self.request(f"/v0/subjects/{identity}/subjects")
+                return {"related": [{"provider": "bangumi", "external_id": str(item["id"]),
+                    "title": item.get("name_cn") or item.get("name", ""), "relation": item.get("relation", "关联"),
+                    "poster": (item.get("images") or {}).get("common", "")} for item in related if item.get("type") == 2]}
+            except httpx.HTTPError:
+                return {"related_warning": "关联作品暂时无法获取"}
+
+        episodes, related = await gather_metadata(fetch_episodes(), fetch_related())
         result["source_episodes"] = [{"id": str(e["id"]), "number": e.get("sort"), "type": e.get("type"),
             "title": e.get("name_cn") or e.get("name"), "air_date": e.get("airdate")} for e in episodes]
-        try:
-            related = await self.request(f"/v0/subjects/{identity}/subjects")
-            result["related"] = [{"provider": "bangumi", "external_id": str(item["id"]),
-                "title": item.get("name_cn") or item.get("name", ""), "relation": item.get("relation", "关联"),
-                "poster": (item.get("images") or {}).get("common", "")} for item in related if item.get("type") == 2]
-        except httpx.HTTPError:
-            result["related_warning"] = "关联作品暂时无法获取"
+        result.update(related)
         return result
 
 
@@ -213,18 +275,24 @@ def save_metadata(db, data: dict, work_id=None, library_id=None, *, refresh=Fals
         set_setting(db, "source_episodes:" + work.id + ":bangumi", {"episodes": data["source_episodes"]})
     for provider, identity in data.get("external_ids", {}).items():
         bind_identity(db, work, provider, identity)
+    # Load each collection once, then retain existing IDs and fields while
+    # applying metadata. Per-episode SELECTs also force an INSERT flush each time.
+    seasons = {item.number: item for item in db.scalars(select(Season).where(Season.work_id == work.id))} if data.get("seasons") else {}
+    episodes = {(item.season, item.number): item for item in db.scalars(select(Episode).where(Episode.work_id == work.id))} if data.get("episodes") else {}
     for values in data.get("seasons", []):
-        season = db.scalar(select(Season).where(Season.work_id == work.id, Season.number == values["number"]))
+        season = seasons.get(values["number"])
         if not season:
             season = Season(work_id=work.id, number=values["number"])
             db.add(season)
+            seasons[values["number"]] = season
         for key in ["title", "poster", "external_ids"]:
             setattr(season, key, values.get(key, {} if key == "external_ids" else ""))
     for values in data.get("episodes", []):
-        episode = db.scalar(select(Episode).where(Episode.work_id == work.id, Episode.season == values["season"], Episode.number == values["number"]))
+        episode = episodes.get((values["season"], values["number"]))
         if not episode:
             episode = Episode(work_id=work.id, season=values["season"], number=values["number"])
             db.add(episode)
+            episodes[(values["season"], values["number"])] = episode
         for key in ["title", "overview", "air_date", "external_ids"]:
             if key in values:
                 setattr(episode, key, values[key])

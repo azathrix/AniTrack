@@ -3,6 +3,8 @@ import {
   createContext,
   isValidElement,
   useContext,
+  useEffect,
+  useRef,
   useId,
   useState,
   type ReactElement,
@@ -19,24 +21,27 @@ import {
   Sparkles,
 } from "lucide-react";
 import { api, type Row } from "../api";
+import { fetchPoster } from "../lib/poster";
 import { Button } from "./ui/button";
 import { Dialog } from "./ui/dialog";
 
 export const NoticeContext = createContext<
   (text: string, error?: boolean) => void
 >(() => {});
-export function useAction() {
+export function useAction(keys: string[] = ["works", "work", "files", "organization", "downloads", "download-detail", "remote-tasks", "subscriptions", "source-picker", "summary"]) {
   const notify = useContext(NoticeContext),
     client = useQueryClient();
   const [busy, setBusy] = useState(false);
   async function run<T>(
     action: () => Promise<T>,
     message = "已保存",
+    affectedKeys = keys,
   ): Promise<T | undefined> {
     setBusy(true);
     try {
       const result = await action();
-      await client.invalidateQueries();
+      // A completed mutation must not wait for slow or unrelated page reads.
+      void client.invalidateQueries({ predicate: query => affectedKeys.includes(String(query.queryKey[0])) });
       if (message) notify(message);
       return result;
     } catch (error) {
@@ -107,11 +112,11 @@ export function Empty({
     </div>
   );
 }
-export function Loading() {
+export function Loading({ text = "正在加载…" }: { text?: string }) {
   return (
     <div className="loading" role="status">
       <Loader2 className="spin" size={22} />
-      正在加载…
+      {text}
     </div>
   );
 }
@@ -150,6 +155,7 @@ export const stateNames: Record<string, string> = {
   completed: "已完成",
   failed: "失败",
   paused: "已暂停",
+  pausing: "暂停中",
   seeding: "做种中",
   archived: "已归档",
   awaiting_match: "待匹配",
@@ -187,16 +193,33 @@ export function Poster({
   title: string;
   className?: string;
 }) {
-  const [failed, setFailed] = useState(false);
+  const [image, setImage] = useState("");
+  const container = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    setImage("");
+    if (!url || !container.current) return;
+    const controller = new AbortController();
+    let objectUrl = "";
+    const observer = new IntersectionObserver(entries => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      observer.disconnect();
+      void fetchPoster(url, controller.signal).then(blob => {
+        if (controller.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setImage(objectUrl);
+      }).catch(() => { /* The existing title placeholder remains visible. */ });
+    }, { rootMargin: "200px" });
+    observer.observe(container.current);
+    return () => {
+      observer.disconnect();
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [url]);
   return (
-    <div className={`poster ${className}`}>
-      {url && !failed ? (
-        <img
-          src={`/api/v1/image?url=${encodeURIComponent(url)}`}
-          alt={title}
-          loading="lazy"
-          onError={() => setFailed(true)}
-        />
+    <div className={`poster ${className}`} ref={container}>
+      {image ? (
+        <img src={image} alt={title} decoding="async" onError={() => setImage("")} />
       ) : (
         <div className="poster-placeholder">
           <Film size={28} />
@@ -229,6 +252,7 @@ export function PageHead({
   );
 }
 export function CheckBox({
+  disabled,
   checked,
   onChange,
   label,
@@ -238,6 +262,7 @@ export function CheckBox({
   checked: boolean;
   onChange: (v: boolean) => void;
   label: string;
+  disabled?: boolean;
   indeterminate?: boolean;
   ariaLabel?: string;
 }) {
@@ -245,6 +270,7 @@ export function CheckBox({
     <label className="check-label">
       <input
         type="checkbox"
+        disabled={disabled}
         checked={checked}
         ref={(node) => {
           if (node) node.indeterminate = indeterminate;
@@ -265,7 +291,7 @@ export function PathInput({
 }) {
   const [open, setOpen] = useState(false),
     [content, setContent] = useState<Row>({ directories: [] }),
-    { run, busy } = useAction();
+    { run, busy } = useAction([]);
   async function load(path = "") {
     const data = await run(
       () => api(`/paths?path=${encodeURIComponent(path)}`),

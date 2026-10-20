@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { api, post, put, type Row } from "../api";
+import { api, post, put, pageItems, workPagination, type Row, type WorkPage } from "../api";
 import { Button } from "./ui/button";
 import { CheckBox, Empty, ErrorState, Field, Loading, PageHead, useAction } from "./shared";
 import { Pagination } from "./pagination";
@@ -10,29 +10,45 @@ import { TaskGroups } from "./task-groups";
 const states: Record<string, string> = { queued: "等待处理", running: "处理中", completed: "已完成", failed: "处理失败", cancelled: "已取消" };
 
 export function UpscaleTasks({ workId }: { workId?: string }) {
-  const query = useQuery({ queryKey: ["upscale-tasks", workId], queryFn: () => api<Row[]>(`/upscale/tasks${workId ? `?work_id=${workId}` : ""}`), refetchInterval: 3000 });
-  const { run, busy } = useAction();
+  const [page, setPage] = useState(1);
+  const [seasonPages, setSeasonPages] = useState<Record<string, number>>({});
   const [status, setStatus] = useState("");
+  const query = useQuery({ queryKey: ["upscale-tasks", workId, page, status, seasonPages],
+    queryFn: ({ signal }) => api<WorkPage | Row[]>(`/upscale/tasks?page=${page}&status=${status}&season_pages=${encodeURIComponent(JSON.stringify(seasonPages))}${workId ? `&work_id=${workId}` : ""}`, { signal }),
+    placeholderData: previous => previous,
+    refetchInterval: query => pageItems(query.state.data).some(t => ["queued", "running"].includes(t.state)) ? 3000 : 15000 });
+  const { run, busy } = useAction(["upscale-tasks", "work", "files", "works", "summary"]);
   const [selected, setSelected] = useState<string[]>([]);
-  const rows = (query.data || []).filter(t => !status || t.state === status);
+  const rows = pageItems(query.data).filter(t => !status || t.state === status);
+  const selectedRows = useRef(new Map<string, Row>());
+  rows.forEach(row => selectedRows.current.set(row.id, row));
+  for (const id of selectedRows.current.keys()) if (!selected.includes(id) && !rows.some(row => row.id === id)) selectedRows.current.delete(id);
+  const chosen = selected.map(id => selectedRows.current.get(id)).filter((row): row is Row => !!row);
   const supports = (task: Row, action: string) => action === "retry" ? task.state === "failed" : action === "cancel" ? ["queued", "running", "failed"].includes(task.state) : ["completed", "cancelled", "failed"].includes(task.state);
   async function batch(action: string) {
     await run(async () => {
-      const targets = rows.filter(t => selected.includes(t.id) && supports(t, action));
+      const targets = chosen.filter(t => supports(t, action));
       if (!targets.length) throw new Error("所选任务不支持此操作");
       const results = await Promise.allSettled(targets.map(t => post(action === "retry" ? `/jobs/${t.id}/retry` : `/upscale/tasks/${t.id}/${action}`)));
-      setSelected([]); await query.refetch();
+      setSelected([]);
       const errors = results.filter(r => r.status === "rejected");
-      if (errors.length) throw new Error(`${errors.length} 项失败，请查看任务后重试`);
+      if (errors.length) { void query.refetch(); throw new Error(`${errors.length} 项失败，请查看任务后重试`); }
     }, "已处理");
   }
   if (query.error) return <ErrorState error={query.error} />;
   if (!query.data) return <Loading />;
-  return <><div className="tabs">{[["", "全部"], ...Object.entries(states)].map(([key, label]) => <button key={key} className={status === key ? "active" : ""} onClick={() => { setStatus(key); setSelected([]); }}>{label}</button>)}</div>
-    {!!rows.length && <div className="selection-bar"><CheckBox label={`已选 ${selected.length} 项`} checked={rows.every(t => selected.includes(t.id))} indeterminate={selected.length > 0 && !rows.every(t => selected.includes(t.id))} onChange={on => setSelected(on ? rows.map(t => t.id) : [])} />
-      <div className="toolbar-actions">{[["retry", "重试"], ["cancel", "取消"], ["cleanup", "清理"]].map(([action, label]) => <Button key={action} size="sm" variant="outline" disabled={busy || !rows.some(t => selected.includes(t.id) && supports(t, action))} onClick={() => batch(action)}>{label}</Button>)}</div></div>}
+  return <><div className="tabs">{[["", "全部"], ...Object.entries(states)].map(([key, label]) => <button key={key} className={status === key ? "active" : ""} onClick={() => { setStatus(key); setPage(1); setSeasonPages({}); setSelected([]); }}>{label}</button>)}</div>
+    {!!rows.length && <div className="selection-bar"><CheckBox label={`已选 ${selected.length} 项`} checked={rows.every(t => selected.includes(t.id))} indeterminate={rows.some(t => selected.includes(t.id)) && !rows.every(t => selected.includes(t.id))} onChange={on => setSelected(current => on ? [...new Set([...current, ...rows.map(t => t.id)])] : current.filter(id => !rows.some(t => t.id === id)))} />
+      <div className="toolbar-actions">{[["retry", "重试"], ["cancel", "取消"], ["cleanup", "清理"]].map(([action, label]) => <Button key={action} size="sm" variant="outline" disabled={busy || !chosen.some(t => supports(t, action))} onClick={() => batch(action)}>{label}</Button>)}</div></div>}
     {!rows.length && <Empty title="暂无超分任务" description="" />}
-    <div className="upscale-tasks"><TaskGroups key={status} rows={rows} selected={selected} onSelection={setSelected} render={task => <div className="upscale-task" key={task.id}>
+    <div className="upscale-tasks"><TaskGroups key={status} rows={rows} pagination={workPagination(query.data, setPage)}
+      onSeasonPage={(key, page) => setSeasonPages(current => ({ ...current, [key]: page }))}
+      loadSelection={async (workId, season) => {
+        const items = await api<Row[]>(`/upscale/tasks/selection?work_id=${encodeURIComponent(workId || "")}&status=${status}${season === undefined ? "" : `&season=${season ?? "none"}`}`);
+        items.forEach(item => selectedRows.current.set(item.id, item));
+        return items;
+      }}
+      selected={selected} onSelection={setSelected} render={task => <div className="upscale-task" key={task.id}>
     <CheckBox label="" ariaLabel={`选择 ${task.name}`} checked={selected.includes(task.id)} onChange={on => setSelected(on ? [...selected, task.id] : selected.filter(id => id !== task.id))} />
     <div className="upscale-task-content"><strong>{task.name}</strong><small>{states[task.state] || task.state} · 目标 {task.height}p · {task.message}</small>
       <progress aria-label={`${task.name} 超分进度`} value={task.progress} max={1} /></div>
@@ -45,10 +61,10 @@ export function UpscaleTasks({ workId }: { workId?: string }) {
 export function UpscalePage() { return <><PageHead title="超分" description="" /><UpscaleTasks /></>; }
 
 export function UpscaleSettings() {
-  const query = useQuery({ queryKey: ["upscale-settings"], queryFn: () => api<Row>("/upscale/settings") });
+  const query = useQuery({ queryKey: ["upscale-settings"], queryFn: ({ signal }) => api<Row>("/upscale/settings", { signal }) });
   const [draft, setDraft] = useState<Row>({ url: "", token: "", height: 1080, automatic: false });
   const [status, setStatus] = useState("");
-  const { run, busy } = useAction();
+  const { run, busy } = useAction(["upscale-settings"]);
   useEffect(() => { if (query.data) setDraft({ ...query.data, token: "" }); }, [query.data]);
   if (query.error) return <ErrorState error={query.error} />;
   return <section className="settings-panel">
@@ -67,10 +83,10 @@ export function UpscaleSettings() {
 
 export function WorkUpscale({ work, onSubmitted }: { work: Row; onSubmitted?: () => void }) {
   const [selected, setSelected] = useState<string[]>([]);
-  const { run, busy } = useAction();
-  const config = useQuery({ queryKey: ["upscale-settings"], queryFn: () => api<Row>("/upscale/settings") });
+  const { run, busy } = useAction(["upscale-tasks", "summary"]);
+  const config = useQuery({ queryKey: ["upscale-settings"], queryFn: ({ signal }) => api<Row>("/upscale/settings", { signal }) });
   const [page, setPage] = useState(1);
-  const tasks = useQuery({ queryKey: ["upscale-tasks", work.id], queryFn: () => api<Row[]>(`/upscale/tasks?work_id=${work.id}`), refetchInterval: 3000 });
+  const tasks = useQuery({ queryKey: ["upscale-tasks", work.id], queryFn: ({ signal }) => api<Row[]>(`/upscale/tasks?work_id=${work.id}`, { signal }), refetchInterval: 3000 });
   const files: Row[] = work.files;
   const height = config.data?.height || 1080;
   const resolution = (file: Row) => file.media_info?.streams?.find((s: Row) => s.codec_type === "video");

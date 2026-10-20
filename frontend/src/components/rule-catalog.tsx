@@ -33,10 +33,10 @@ export function RuleCatalog() {
   const [query, setQuery] = useState("");
   const [installing, setInstalling] = useState("");
   const client = useQueryClient();
-  const { run, busy } = useAction();
+  const { run, busy } = useAction(["rules", "rules-catalog", "cinema-recommendations"]);
   const catalog = useQuery({
     queryKey: ["rules-catalog"],
-    queryFn: () => api<Catalog>("/rules/catalog"),
+    queryFn: ({ signal }) => api<Catalog>("/rules/catalog", { signal }),
     enabled: open,
     retry: false,
   });

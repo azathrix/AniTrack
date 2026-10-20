@@ -1,15 +1,70 @@
 import asyncio
 import logging
+from concurrent.futures import Future
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from threading import Thread
 
 import httpx
 
 from sqlalchemy import delete, or_, select
 
 from .db import get_setting, session, set_setting
+from .download_control import builtin
 from .models import DownloadTask, ExternalIdentity, Feed, Job, Library, Subscription, TorrentPreview, now
 
 logger = logging.getLogger("anitrick.jobs")
+
+# Long transfers must not occupy the slots used by search or downloader control.
+JOB_LANES = {"download": "transfer", "upscale": "upscale", "resource_search": "search",
+    "sync_downloads": "sync", "scan": "files", "organize": "files", "archive": "files"}
+LANE_LIMITS = {"transfer": 2, "upscale": 1, "files": 1, "search": 1, "sync": 1, "maintenance": 2}
+
+
+@asynccontextmanager
+async def background_service():
+    """Keep synchronous filesystem/SQLite waits off the HTTP event loop."""
+    ready, finished = Future(), Future()
+
+    async def serve():
+        from .maintenance import maintenance_loop
+        tasks = [asyncio.create_task(worker()), asyncio.create_task(maintenance_loop())]
+        ready.set_result((asyncio.get_running_loop(), asyncio.current_task()))
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def run():
+        try:
+            asyncio.run(serve())
+        except asyncio.CancelledError:
+            finished.set_result(None)
+        except BaseException as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            finished.set_exception(exc)
+            logger.exception("后台任务服务意外停止")
+        else:
+            finished.set_result(None)
+
+    thread = Thread(target=run, name="anitrick-jobs")
+    thread.start()
+    try:
+        await asyncio.shield(asyncio.wrap_future(ready))
+        yield
+    finally:
+        if not ready.done():
+            await asyncio.shield(asyncio.wrap_future(ready))
+        if not ready.exception() and not finished.done():
+            loop, task = ready.result()
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(task.cancel)
+        # Join only after download cancellation has flushed resumable checkpoints.
+        await asyncio.to_thread(thread.join)
+        finished.result()
 
 
 def enqueue(db, kind, payload):
@@ -39,6 +94,14 @@ async def run_job(identity):
     from .transfers import archive_download, dispatch_download, sync_downloads, organize_downloads
     with session() as db:
         job = db.get(Job, identity)
+        if job.state not in {"queued", "running"}:
+            return
+        if job.kind == "download":
+            task = db.get(DownloadTask, job.payload["task_id"])
+            if task.state in {"pausing", "paused", "cancelled"}:
+                task.state = "cancelled" if task.state == "cancelled" else "paused"
+                job.state, job.message = task.state, "已取消" if task.state == "cancelled" else "已暂停"
+                return
         job.state, job.attempts, job.updated_at = "running", job.attempts + 1, now()
         kind, payload = job.kind, job.payload
         # Persist attempt time even on network failure to prevent a 30-second retry loop.
@@ -72,7 +135,13 @@ async def run_job(identity):
         result = await handlers[kind]()
         with session() as db:
             job = db.get(Job, identity)
+            previous_progress = job.progress
             job.state, job.progress, job.result, job.message, job.updated_at = "completed", 1, result or {}, "执行完成", now()
+            if kind == "download" and ((result or {}).get("paused") or (result or {}).get("cancelled")):
+                task = db.get(DownloadTask, payload["task_id"])
+                task.state = "cancelled" if task.state == "cancelled" else "paused"
+                task.speed, task.eta = 0, None
+                job.state, job.progress, job.message = task.state, previous_progress, "已取消" if task.state == "cancelled" else "已暂停"
             if kind == "upscale" and (result or {}).get("cancelled"):
                 job.state, job.message = "cancelled", "已取消，原文件保留"
     except asyncio.CancelledError:
@@ -81,6 +150,12 @@ async def run_job(identity):
             # Leave external submissions marked running so startup reconciles an unknown outcome.
             job.state = "running" if kind == "download" else "queued"
             job.message = "服务停止，启动后核对执行状态"
+            if kind == "download":
+                task = db.get(DownloadTask, payload["task_id"])
+                if task.state in {"paused", "pausing", "cancelled"}:
+                    task.state = "cancelled" if task.state == "cancelled" else "paused"
+                    job.state = task.state
+                task.speed, task.eta = 0, None
         raise
     except Exception as exc:
         with session() as db:
@@ -94,9 +169,13 @@ async def run_job(identity):
                 job.payload = {**job.payload, "retry_at": (datetime.now(timezone.utc) + timedelta(minutes=delay)).isoformat()}
             if kind == "download":
                 task = db.get(DownloadTask, payload["task_id"])
-                if task.state != "cancelled":
+                if task.state in {"pausing", "paused", "cancelled"}:
+                    task.state = "cancelled" if task.state == "cancelled" else "paused"
+                    job.state, job.message = task.state, "已取消" if task.state == "cancelled" else "已暂停"
+                else:
                     task.state, task.error = "failed", str(exc)
-                task.episode_key = None
+                    task.episode_key = None
+                task.speed, task.eta = 0, None
             if kind == "archive":
                 task = db.get(DownloadTask, payload["task_id"])
                 task.state, task.error = "awaiting_approval", str(exc)
@@ -110,44 +189,49 @@ async def run_job(identity):
         logger.warning("Task %s (%s) failed: %s", identity, kind, type(exc).__name__)
 
 
-async def worker():
-    active = {}
+def recover_download_jobs():
     with session() as db:
         for job in db.scalars(select(Job).where(Job.state == "running")):
             task = db.get(DownloadTask, job.payload.get("task_id")) if job.kind == "download" else None
-            if task and not task.details.get("builtin") and task.details.get("engine") not in {"ffmpeg", "http"}:
+            if task and task.state in {"pausing", "paused", "cancelled"}:
+                task.state = "cancelled" if task.state == "cancelled" else "paused"
+                task.speed, task.eta = 0, None
+                job.state = task.state
+            elif task and (task.state == "archived" or task.details.get("file_ids") or (task.progress >= 1 and not task.library_id)):
+                job.state, job.progress, job.message = "completed", 1, "下载已完成"
+            elif task and not builtin(task):
                 job.state = "failed"
                 job.message = "提交下载时服务中断，请先核对下载器；已有任务可在全部任务中接管，避免重复提交"
                 task.state, task.error = "failed", job.message
                 task.episode_key = None
             else:
                 job.state = "queued"
+                if task:
+                    task.state, task.speed, task.eta = "queued", 0, None
+
+
+async def worker():
+    active = {}
+    recover_download_jobs()
     tick = 0
     try:
         while True:
             active = {task: kind for task, kind in active.items() if not task.done()}
-            if len(active) < 3:
-                with session() as db:
-                    query = select(Job).where(Job.state == "queued").order_by(Job.created_at)
-                    query = query.where(or_(Job.kind != "upscale", Job.payload["retry_at"].as_string().is_(None),
-                        Job.payload["retry_at"].as_string() <= now()))
-                    if any(kind in {"organize", "archive"} for kind in active.values()):
-                        query = query.where(Job.kind.not_in(["organize", "archive"]))
-                    if sum(kind == "download" for kind in active.values()) >= 2:
-                        query = query.where(Job.kind != "download")
-                    if "scan" in active.values():
-                        query = query.where(Job.kind != "scan")
-                    if "upscale" in active.values():
-                        query = query.where(Job.kind != "upscale")
-                    job = db.scalar(query)
-                    if job:
+            for lane, limit in LANE_LIMITS.items():
+                available = limit - sum(value == lane for value in active.values())
+                kinds = [kind for kind, value in JOB_LANES.items() if value == lane]
+                for _ in range(available):
+                    with session() as db:
+                        query = select(Job).where(Job.state == "queued").order_by(Job.created_at, Job.id)
+                        query = query.where(Job.kind.in_(kinds) if kinds else Job.kind.not_in(JOB_LANES))
+                        query = query.where(or_(Job.kind != "upscale", Job.payload["retry_at"].as_string().is_(None),
+                            Job.payload["retry_at"].as_string() <= now()))
+                        job = db.scalar(query)
+                        if not job:
+                            break
                         identity = job.id
-                        kind = job.kind
                         job.state = "running"
-                    else:
-                        identity = None
-                if identity:
-                    active[asyncio.create_task(run_job(identity))] = kind
+                    active[asyncio.create_task(run_job(identity))] = lane
             if tick % 30 == 0:
                 schedule()
             tick += 1

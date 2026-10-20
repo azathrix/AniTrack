@@ -7,14 +7,15 @@ from sqlalchemy import select
 
 from .db import session
 from .models import Feed, Job, Resource, Rule
-from .resources import KazumiProvider
+from .resources import resource_provider
 
 
-def search_groups(db):
-    return [{"id": "rule:" + r.id, "rule_id": r.id, "kind": "kazumi", "name": r.name,
-             "state": "queued", "items": [], "error": ""} for r in db.scalars(select(Rule).where(Rule.enabled.is_(True)))] + [
+def search_groups(db, scope="all"):
+    return [{"id": "rule:" + r.id, "rule_id": r.id, "kind": r.document.get("provider", "kazumi"), "name": r.name,
+             "state": "queued", "items": [], "error": ""} for r in db.scalars(select(Rule).where(Rule.enabled.is_(True)))
+             if scope != "vod" or r.document.get("provider") == "maccms"] + ([
         {"id": "rss:" + f.id, "feed_id": f.id, "kind": "rss", "name": f.name,
-         "state": "queued", "items": [], "error": ""} for f in db.scalars(select(Feed).where(Feed.enabled.is_(True)))]
+         "state": "queued", "items": [], "error": ""} for f in db.scalars(select(Feed).where(Feed.enabled.is_(True)))] if scope == "all" else [])
 
 
 async def run_search(identity):
@@ -38,8 +39,8 @@ async def run_search(identity):
                         rule = db.get(Rule, group["rule_id"])
                         if not rule or not rule.enabled:
                             raise ValueError("来源已停用")
-                if group["kind"] == "kazumi":
-                    items = await asyncio.wait_for(KazumiProvider(rule.document).search(query), timeout=20)
+                if group["kind"] != "rss":
+                    items = await asyncio.wait_for(resource_provider(rule.document).search(query), timeout=20)
                 group.update(state="completed", items=items[:100], error="")
             except Exception as exc:
                 error = "来源搜索超时" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else str(exc)

@@ -49,9 +49,11 @@ def init_db():
 
 
 @contextmanager
-def session():
+def session(*, immediate=False):
     with SessionLocal() as db:
         try:
+            if immediate:
+                db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             yield db
             db.commit()
         except Exception:

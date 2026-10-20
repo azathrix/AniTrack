@@ -3424,6 +3424,11 @@ td.file-title small {
     flex-basis: 100%;
   }
 }
+.download-source { display: grid; gap: 12px; margin: 20px 0; }
+.download-source > div { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 12px; }
+.download-source dt { color: var(--muted); }
+.download-source dd { margin: 0; overflow-wrap: anywhere; }
+.download-source a { color: var(--primary); }
 .source-section { margin: 24px 0; padding-top: 18px; border-top: 1px solid var(--border); }
 .source-section .section-title { margin-bottom: 14px; }
 .source-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 18px; }
@@ -3431,6 +3436,16 @@ td.file-title small {
 .source-card > :first-child { width: 100%; aspect-ratio: 2 / 3; border-radius: 10px; overflow: hidden; object-fit: cover; }
 .source-card strong { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .source-card:hover strong { color: var(--primary); }
+.source-result { min-width: 0; }
+.source-result .source-card { width: 100%; }
+.work-cover.source-card { display: block; }
+.source-title { padding: 9px 0 0; border: 0; background: none; color: inherit; font-size: 13px; font-weight: 600; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.source-result:hover .poster-actions, .source-result:focus-within .poster-actions { opacity: 1; pointer-events: auto; }
+.source-import-match { margin-top: 22px; }
+.source-import-footer { position: sticky; bottom: 0; z-index: 2; padding: 14px 0; background: var(--surface); }
+.source-import-match .source-card[aria-pressed=true] { outline: 2px solid var(--primary); outline-offset: 4px; border-radius: 10px; }
+.completion-entries.paginated { max-height: none; overflow: visible; }
+.completion-entry.movie-entry { grid-template-columns: 20px minmax(0, 1fr) auto; }
 .source-error, .resource-action-bar { display: flex; gap: 12px; align-items: center; justify-content: space-between; margin: 12px 0; }
 .resource-action-bar { justify-content: flex-start; }
 .source-binding { margin: 8px 0 22px; }
@@ -3527,6 +3542,27 @@ td.file-title small {
 .watch-now .toolbar-actions { flex-shrink: 0; }
 .watch-sidebar { min-width: 0; align-self: start; padding: 20px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
 .watch-source-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 22px; }
+.watch-history-list { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 0 20px; }
+.watch-history-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; gap: 20px; align-items: center; padding: 20px 0; }
+.watch-history-row + .watch-history-row { border-top: 1px solid var(--border); }
+.watch-history-info { min-width: 0; }
+.watch-history-info h2 { font-size: 15px; margin: 0 0 8px; overflow-wrap: anywhere; }
+.watch-history-info p { color: var(--muted); font-size: 12px; margin: 0 0 12px; overflow-wrap: anywhere; }
+.watch-history-info progress { display: block; width: 100%; height: 4px; accent-color: var(--primary); }
+.watch-history-info progress { appearance: none; border: 0; border-radius: 4px; overflow: hidden; background: var(--border); }
+.watch-history-info progress::-webkit-progress-bar { background: var(--border); }
+.watch-history-info progress::-webkit-progress-value { background: var(--primary); }
+.watch-history-info progress::-moz-progress-bar { background: var(--primary); }
+.watch-history-row .poster-placeholder { padding: 0; }
+.watch-history-row .poster-placeholder span { display: none; }
+.watch-history-row .poster-placeholder svg { flex-shrink: 0; width: 23px; height: 23px; }
+.watch-history-meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 9px; color: var(--muted); font-size: 12px; }
+.watch-history-actions { display: flex; gap: 8px; align-items: center; }
+@media (max-width: 700px) {
+  .watch-history-list { padding: 0 14px; }
+  .watch-history-row { grid-template-columns: 52px minmax(0, 1fr); gap: 12px; padding: 16px 0; }
+  .watch-history-actions { grid-column: 2; justify-content: flex-end; }
+}
 .watch-source-toolbar .tabs { gap: 16px; margin: 0; }
 .watch-source-toolbar .btn { padding-inline: 6px; }
 .watch-episode-heading { display: flex; align-items: baseline; gap: 8px; margin: 24px 0 12px; }

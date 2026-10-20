@@ -6,37 +6,40 @@ import secrets
 import sqlite3
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from argon2.exceptions import VerificationError
 from fastapi import APIRouter, Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.exc import IntegrityError
 
 from .config import settings
-from .catalog import missing_episode, work_views
+from .catalog import episode_presence, missing_episode, work_views
 from .db import get_setting, init_db, session, set_setting
 from .downloaders import adapter, capabilities
-from .jobs import enqueue, worker
+from .jobs import background_service, enqueue
 from .media import bind_identity, episode_status
+from .media_views import file_summaries
 from .models import (Admin, DownloadTask, Downloader, Episode, EpisodeMapping, ExternalIdentity, Feed,
-                     Job, Library, MediaFile, OrganizationPlan, Resource, Rule, Season, Session, Subscription, TorrentPreview, Work, now)
+                     Job, Library, MediaFile, OrganizationPlan, Resource, Rule, Season, Session, Setting, Subscription, TorrentPreview, Work, now)
 from .network import client, http_url
 from .organizer import make_plan
 from .organization_history import cleanup_history, history_entries
 from .paths import checked_path
+from .pagination import group_rows, task_page, task_selection
 from .playback import router as playback_router
 from .providers import Bangumi, PROVIDERS, metadata_source, save_metadata
-from .resources import KazumiProvider, validate_rule
+from .resources import resource_provider, validate_rule
 from .review import count_pending, file_views
 from .rule_catalog import get_catalog, install_document, install_from_catalog, read_json, rule_url
 from .rss import router as rss_router
-from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, LibraryInput, LoginInput, OrganizationCleanupInput, SubscriptionInput, WebsiteInput, WorkView, WorksPage
+from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, LibraryInput, LoginInput, OrganizationCleanupInput, SourceCollectInput, SubscriptionInput, WebsiteInput, WorkView, WorksPage
 from .security import decrypt, encrypt, hasher, new_session, require_admin
 from .subscriptions import preview_subscription
 from .transfers import assert_download_idle, enqueue_download
@@ -47,11 +50,13 @@ from .watch_progress import router as watch_progress_router
 @asynccontextmanager
 async def lifespan(app):
     init_db()
-    task = asyncio.create_task(worker()) if settings().scheduler else None
-    yield
-    if task:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+    from .cinema import CinemaPages
+    app.state.cinema = CinemaPages()
+    try:
+        async with background_service() if settings().scheduler else nullcontext():
+            yield
+    finally:
+        await app.state.cinema.close()
 
 
 app = FastAPI(title="AniTrack API", version="0.1.0", lifespan=lifespan)
@@ -279,17 +284,20 @@ def works(q: str = "", kind: str = "", status: str = "", library_id: str = "",
 
 
 @router.get("/works/{identity}")
-def work_detail(identity: str):
+def work_detail(identity: str, compact: bool = False):
     with session() as db:
         work = get(db, Work, identity)
         return {**work_view(db, work), "episodes": episode_status(db, identity),
+            "updating": db.scalar(select(Job.id).where(Job.state.in_(["queued", "running"]),
+                Job.kind.in_(["scan", "organize", "archive", "download", "refresh_metadata", "upscale"])).limit(1)) is not None,
             "airing": get_setting(db, "airing:" + identity),
             "website_bindings": get_setting(db, "website_bindings:" + identity),
             "subscriptions": [row(s) for s in db.scalars(select(Subscription).where(Subscription.work_id == identity, Subscription.kind == "kazumi"))],
             "metadata_source": metadata_source(db, identity), "metadata_refresh": get_setting(db, "metadata_refresh:" + identity),
             "source_episodes": get_setting(db, "source_episodes:" + identity + ":bangumi").get("episodes", []),
             "seasons": [row(s) for s in db.scalars(select(Season).where(Season.work_id == identity))],
-            "files": [row(f) for f in db.scalars(select(MediaFile).where(MediaFile.work_id == identity))],
+            "files": file_summaries(db, select(MediaFile).where(MediaFile.work_id == identity)) if compact else
+                [row(f) for f in db.scalars(select(MediaFile).where(MediaFile.work_id == identity))],
             "mappings": [row(m) for m in db.scalars(select(EpisodeMapping).where(EpisodeMapping.work_id == identity))]}
 
 
@@ -368,7 +376,11 @@ async def metadata_import(data: dict = Body(...)):
     if provider not in PROVIDERS:
         raise ValueError("不支持的元数据来源")
     detail = await PROVIDERS[provider]().detail(str(data["external_id"]), data.get("kind", "tv"))
-    with session() as db:
+    return await asyncio.to_thread(save_metadata_import, data, detail, provider)
+
+
+def save_metadata_import(data, detail, provider):
+    with session(immediate=True) as db:
         work_id = data.get("work_id")
         selected_files = [get(db, MediaFile, value["id"]) for value in data.get("files", [])]
         from .file_tasks import assert_files_idle
@@ -416,14 +428,25 @@ async def discover(mode: str = "trending", q: str = "", day: int = 0, offset: in
     return result
 
 
+@router.get("/discover/cinema")
+async def discover_cinema(request: Request, page: int = Query(default=1, ge=1, le=100),
+        kind: Literal["", "movie", "tv"] = "", catalog: Literal["", "tmdb", "sources"] = "",
+        progressive: bool = False, refresh: int = Query(default=0, ge=0)):
+    from .vod import browse_cinema
+    if progressive:
+        return await request.app.state.cinema.get(page, kind, catalog, refresh)
+    return await browse_cinema(page, kind, catalog)
+
+
 @router.get("/files")
-def files(status: str = "", q: str = "", review: bool = False):
+def files(status: str = "", q: str = "", review: bool = False, page: int = Query(default=0, ge=0)):
     with session() as db:
-        return [item for item in file_views(db)
+        items = [item for item in file_views(db, compact=bool(page))
             if (not q or q.casefold() in item["path"].casefold())
             and (not (review or status == "pending") or item["needs_attention"])
             and (not status or status == "pending" or
                  (item["attention_state"] if review or status in {"conflict", "failed", "unmapped"} else item["state"]) == status)]
+        return group_rows(items, page)
 
 
 @router.put("/files/{identity}")
@@ -469,9 +492,9 @@ def execute_organization(identity: str):
 
 
 @router.get("/organization/history")
-def organization_history():
+def organization_history(page: int = Query(default=0, ge=0)):
     with session() as db:
-        return history_entries(db)
+        return group_rows(history_entries(db), page)
 
 
 @router.post("/organization/history/cleanup")
@@ -624,15 +647,38 @@ def confirm_torrent(data: dict = Body(...)):
 
 
 @router.get("/downloads")
-def downloads(include_cleaned: bool = False):
+def downloads(include_cleaned: bool = False, page: int = Query(default=0, ge=0), status: str = "", season_pages: str = "{}"):
+    from .download_control import actions
     with session() as db:
-        query = select(DownloadTask).order_by(DownloadTask.created_at.desc())
-        if not include_cleaned:
-            query = query.where(DownloadTask.cleaned_at.is_(None))
-        titles = {w.id: w.title for w in db.scalars(select(Work))}
-        return [{**row(t, ["details", "uri"]), "work_title": titles.get(t.work_id, ""), "download_complete": t.progress >= 1,
+        query = download_query(status, include_cleaned)
+        summary_query = select(func.count(), func.coalesce(func.sum(DownloadTask.speed), 0)).where(
+            DownloadTask.cleaned_at.is_(None), DownloadTask.state == "downloading")
+        count, speed = db.execute(summary_query).one()
+        pagination = None
+        if page:
+            query, pagination = task_page(db, query, DownloadTask, DownloadTask.work_id, DownloadTask.season, page, season_pages)
+        tasks = list(db.scalars(query))
+        titles = {w.id: w.title for w in db.scalars(select(Work).where(Work.id.in_({t.work_id for t in tasks if t.work_id})))}
+        items = [{**row(t, ["details", "uri"]), "actions": actions(t), "work_title": titles.get(t.work_id, ""), "download_complete": t.progress >= 1,
             "can_cleanup": t.state in {"archived", "failed", "cancelled"} or (t.state == "completed" and not t.library_id),
-            "details": {k: v for k, v in t.details.items() if k not in {"headers_secret"}}} for t in db.scalars(query)]
+            "details": {k: v for k, v in t.details.items() if k not in {"headers_secret"}}} for t in tasks]
+        return {"items": items, **pagination, "summary": {"downloading": count, "speed": speed}} if pagination else items
+
+
+def download_query(status="", include_cleaned=False):
+    query = select(DownloadTask).order_by(DownloadTask.created_at.desc(), DownloadTask.id.desc())
+    if not include_cleaned:
+        query = query.where(DownloadTask.cleaned_at.is_(None))
+    if status:
+        states = {"downloading": ["downloading", "resolving"], "paused": ["paused", "pausing"]}.get(status, [status])
+        query = query.where(DownloadTask.state.in_(states))
+    return query
+
+
+@router.get("/downloads/selection")
+def download_selection(work_id: str, season: str = "", status: str = ""):
+    with session() as db:
+        return task_selection(db, download_query(status), DownloadTask, DownloadTask.work_id, DownloadTask.season, work_id, season)
 
 
 @router.post("/downloads/{identity}/cleanup")
@@ -660,7 +706,7 @@ async def cleanup_download(identity: str):
 @router.post("/downloads")
 def create_download(data: DownloadInput):
     with session() as db:
-        task, created = enqueue_download(db, data)
+        task, created = enqueue_download(db, data, recover=True)
         return {"id": task.id, "created": created}
 
 
@@ -672,28 +718,38 @@ def sync_downloads():
 
 @router.get("/downloads/{identity}")
 def download_settings(identity: str):
+    from .download_control import actions
     with session() as db:
         task = get(db, DownloadTask, identity)
         work = db.get(Work, task.work_id) if task.work_id else None
-        return {**row(task, ["details"]),
+        rule = db.get(Rule, task.details["rule_id"]) if task.details.get("rule_id") else None
+        selection = task.details.get("source_selection") or {}
+        return {**row(task, ["details"]), "actions": actions(task),
+            "can_cleanup": task.state in {"archived", "failed", "cancelled"} or (task.state == "completed" and not task.library_id),
             **{key: task.details.get(key) for key in ["resource_type", "episode_end"]},
             "origin": task.details.get("origin", "subscription" if task.details.get("auto_organize") else "manual"),
             "work_title": work.title if work else "", "work_kind": work.kind if work else "",
+            "source_info": {"name": rule.name if rule else "", "road": selection.get("road_name") or (
+                f"线路 {selection['road'] + 1}" if isinstance(selection.get("road"), int) else ""),
+                "episode": selection.get("title", ""), "work_url": selection.get("source", ""),
+                "url": task.uri if task.uri.startswith(("http://", "https://")) else "",
+                "is_page": task.details.get("resource_type") == "page"},
+            "builtin": bool(task.details.get("builtin")),
             "work_confirmed": bool(work and work.confirmed)}
 
 
 @router.put("/downloads/{identity}")
 def edit_download(identity: str, data: DownloadEditInput):
     from .resources import resource_key
-    from .transfers import validate_download
+    from .transfers import reset_source, validate_download
     with session() as db:
         task = get(db, DownloadTask, identity)
         if task.cleaned_at:
             raise ValueError("任务已清理，历史记录只读")
         if task.state not in {"failed", "cancelled"}:
             raise ValueError("只有失败或已取消的下载可以修改设置")
-        if task.details.get("file_ids") or task.details.get("local_path"):
-            raise ValueError("任务已产生本地文件，请在整理页面处理；流媒体失败可直接重试")
+        if task.details.get("file_ids") or task.progress >= 1:
+            raise ValueError("下载已完成，请在整理页面处理")
         if any(job.payload.get("task_id") == identity for job in db.scalars(select(Job).where(
                 Job.kind == "download", Job.state.in_(["queued", "running"])) )):
             raise ValueError("下载任务仍在执行，请稍后修改")
@@ -706,6 +762,8 @@ def edit_download(identity: str, data: DownloadEditInput):
         key = resource_key(data.uri)
         if db.scalar(select(DownloadTask).where(DownloadTask.resource_key == key, DownloadTask.id != identity)):
             raise ValueError("该资源已有下载任务，请修改现有任务")
+        if task.uri != data.uri or task.details.get("resource_type", "auto") != data.resource_type:
+            reset_source(task)
         details = {**task.details, "resource_type": data.resource_type, "episode_end": data.episode_end,
                    "auto_organize": auto_organize, "origin": origin}
         if task.uri != data.uri:
@@ -723,10 +781,10 @@ def edit_download(identity: str, data: DownloadEditInput):
         return {"id": task.id, "message": "设置已保存，可重试下载"}
 
 
-@router.post("/downloads/{identity}/action")
-async def download_action(identity: str, data: dict = Body(...)):
+def prepare_download_action(identity, data):
+    from .download_control import actions, builtin, jobs_for, local_action
     action = data["action"]
-    with session() as db:
+    with session(immediate=True) as db:
         item = get(db, DownloadTask, identity)
         downloader = db.get(Downloader, item.downloader_id) if item.downloader_id else None
         remote_id = item.remote_id
@@ -741,27 +799,46 @@ async def download_action(identity: str, data: dict = Body(...)):
             from .transfers import reserve_episode
             reserve_episode(db, item)
             item.state, item.error = "queued", ""
-            return row(enqueue(db, "download", {"task_id": identity}))
-        if action == "cancel":
-            item.state = "cancelled"
-            item.episode_key = None
-        elif action not in {"pause", "resume"}:
+            return {"result": row(enqueue(db, "download", {"task_id": identity}))}
+        if action not in {"pause", "resume", "cancel"}:
             raise ValueError("不支持的操作")
-        elif item.details.get("builtin") or item.details.get("engine") in {"ffmpeg", "http"}:
-            raise ValueError("流媒体任务支持取消及失败重试，不支持暂停")
+        if (action == "pause" and item.state in {"paused", "pausing"}) or (action == "cancel" and item.state == "cancelled"):
+            return {"result": {"ok": True}}
+        if action not in actions(item):
+            raise ValueError("当前状态不能执行此操作")
+        if builtin(item) or not remote_id:
+            if not builtin(item) and action != "cancel" and any(j.state == "running" for j in jobs_for(db, identity)):
+                raise ValueError("正在提交下载，请稍后暂停")
+            local_action(db, item, action)
+            return {"result": {"ok": True}}
+    return {"downloader": downloader, "remote_id": remote_id}
+
+
+@router.post("/downloads/{identity}/action")
+async def download_action(identity: str, data: dict = Body(...)):
+    prepared = await asyncio.to_thread(prepare_download_action, identity, data)
+    if "result" in prepared:
+        return prepared["result"]
+    downloader, remote_id, action = prepared["downloader"], prepared["remote_id"], data["action"]
     if downloader and remote_id:
         async with adapter(downloader) as remote:
             await remote.action(remote_id, "remove" if action == "cancel" else action)
-    with session() as db:
-        item = db.get(DownloadTask, identity)
-        item.state = {"cancel": "cancelled", "pause": "paused", "resume": "downloading"}[action]
-        if action == "cancel":
-            item.remote_id = ""
+    def save_state():
+        with session() as db:
+            item = db.get(DownloadTask, identity)
+            item.state = {"cancel": "cancelled", "pause": "paused", "resume": "downloading"}[action]
+            if action == "cancel":
+                item.remote_id = ""
+                item.episode_key = None
+            if action in {"cancel", "pause"}:
+                item.speed, item.eta = 0, None
+    await asyncio.to_thread(save_state)
     return {"ok": True}
 
 
 @router.post("/downloads/batch")
 async def batch_downloads(data: dict = Body(...)):
+    from .download_control import actions
     identities = list(dict.fromkeys(data.get("ids", [])))
     if not identities or len(identities) > 2000:
         raise ValueError("请选择 1–2000 个任务")
@@ -771,6 +848,10 @@ async def batch_downloads(data: dict = Body(...)):
     results = []
     for identity in identities:
         try:
+            with session() as db:
+                if action not in actions(get(db, DownloadTask, identity)):
+                    results.append({"id": identity, "ok": True, "skipped": True})
+                    continue
             if action == "cleanup":
                 await cleanup_download(identity)
             else:
@@ -850,14 +931,24 @@ def resources(q: str = ""):
 def subscriptions():
     with session() as db:
         result = []
-        for item in db.scalars(select(Subscription).order_by(Subscription.created_at.desc())):
-            episodes = [e for e in episode_status(db, item.work_id) if e["season"] == item.season]
-            status = get_setting(db, "subscription_completed:" + item.id)
+        items = list(db.scalars(select(Subscription).order_by(Subscription.created_at.desc())))
+        if not items:
+            return result
+        ids = {item.work_id for item in items}
+        works = {work["id"]: work for work in work_views(db, list(db.scalars(select(Work).where(Work.id.in_(ids)))))}
+        counts = {(identity, season): (total, collected) for identity, season, total, collected in db.execute(
+            select(Episode.work_id, Episode.season, func.count(), func.sum(case((episode_presence(), 1), else_=0)))
+            .where(Episode.work_id.in_(ids)).group_by(Episode.work_id, Episode.season))}
+        statuses = {setting.key: setting.value for setting in db.scalars(select(Setting).where(
+            Setting.key.in_(["subscription_completed:" + item.id for item in items])))}
+        for item in items:
+            total, collected = counts.get((item.work_id, item.season), (0, 0))
+            status = statuses.get("subscription_completed:" + item.id, {})
             completed = bool(status.get("completed"))
-            result.append({**row(item), "work": work_view(db, get(db, Work, item.work_id)),
+            result.append({**row(item), "work": works[item.work_id],
                 "completed": completed,
                 "cancelled": bool(status.get("cancelled")) or (not item.enabled and not completed),
-                "season_collected": sum(e["state"] == "collected" for e in episodes), "season_total": len(episodes),
+                "season_collected": collected, "season_total": total,
                 "next_check": (item.next_check or ((datetime.fromisoformat(item.last_checked) + timedelta(minutes=item.interval_minutes)).isoformat() if item.last_checked else None)) if item.enabled else None})
         return result
 
@@ -869,6 +960,8 @@ def check_subscription_input(db, data):
     work = get(db, Work, data.work_id)
     if not work.confirmed:
         raise ValueError("请先确认作品匹配")
+    if data.kind == "kazumi" and work.kind == "movie":
+        raise ValueError("电影请直接下载，无需追番")
     try:
         ZoneInfo(data.timezone)
     except (ZoneInfoNotFoundError, ValueError):
@@ -1006,8 +1099,11 @@ def start_resource_search(data: dict = Body(...)):
     query = str(data.get("q", "")).strip()
     if not query or len(query) > 200:
         raise ValueError("请输入 1–200 个字符的搜索词")
+    scope = data.get("scope", "all")
+    if scope not in ("all", "website", "vod"):
+        raise ValueError("搜索范围无效")
     with session() as db:
-        job = Job(kind="resource_search", payload={"q": query}, result={"groups": search_groups(db), "q": query})
+        job = Job(kind="resource_search", payload={"q": query}, result={"groups": search_groups(db, scope), "q": query})
         db.add(job)
         db.flush()
         return row(job)
@@ -1015,11 +1111,34 @@ def start_resource_search(data: dict = Body(...)):
 
 @router.get("/resources/search/{identity}")
 def resource_search_status(identity: str):
+    from .source_library import source_bindings, source_key
     with session() as db:
         job = get(db, Job, identity)
         if job.kind != "resource_search":
             raise ValueError("搜索不存在")
-        return row(job)
+        bindings = source_bindings(db)
+        result = {**job.result, "groups": [{**group, "items": [
+            {**item, **bindings.get(source_key(group.get("rule_id"), item.get("source", "")), {})}
+            for item in group.get("items", [])]} for group in job.result.get("groups", [])]}
+        return {**row(job), "result": result}
+
+
+@router.post("/resources/collect")
+async def collect_resource(data: SourceCollectInput):
+    from .source_library import collect_source
+    identity = await collect_source(data)
+    def result():
+        with session() as db:
+            work = get(db, Work, identity)
+            return {**work_view(db, work), "website_bindings": get_setting(db, "website_bindings:" + identity)}
+    return await asyncio.to_thread(result)
+
+
+@router.get("/resources/binding")
+def resource_binding(rule_id: str, source: str):
+    from .source_library import source_bindings, source_key
+    with session() as db:
+        return source_bindings(db).get(source_key(rule_id, source))
 
 
 @router.post("/resources/search/{identity}/retry")
@@ -1039,11 +1158,17 @@ def retry_resource_source(identity: str, data: dict = Body(...)):
 
 @router.post("/completion/preview")
 async def preview_completion(data: WebsiteInput):
-    from .websites import availability, website_snapshot
+    from .websites import website_snapshot
     snapshot = await website_snapshot(data)
-    with session() as db:
+    return await asyncio.to_thread(save_completion_preview, data, snapshot)
+
+
+def save_completion_preview(data, snapshot):
+    from .websites import availability, validate_target
+    with session(immediate=True) as db:
+        validate_target(db, data)
         job = Job(kind="completion_preview", state="completed", payload=data.model_dump(),
-            result={**snapshot, "entries": availability(db, data, snapshot["entries"])})
+            result={**snapshot, "entries": availability(db, data, snapshot["entries"], recover=True)})
         db.add(job)
         db.flush()
         return {"preview_id": job.id, **job.result}
@@ -1066,7 +1191,7 @@ async def completion_quality(data: dict = Body(...)):
     async with slots:
         try:
             async with asyncio.timeout(95):
-                media = await KazumiProvider(document).resolve(entry["url"])
+                media = await resource_provider(document).resolve(entry["url"])
                 return await inspect_media(media)
         except (httpx.HTTPError, TimeoutError, OSError, ValueError):
             return {"videos": [], "size": None, "warning": "暂时无法检测，可重试"}
@@ -1083,10 +1208,12 @@ def submit_completion(data: dict = Body(...)):
         ids = data.get("selected_ids", [])
         if not ids or not set(ids).issubset({e["id"] for e in preview.result["entries"]}):
             raise ValueError("请勾选有效的缺集")
+        if get(db, Work, target.work_id).kind == "movie" and len(set(ids)) > 1:
+            raise ValueError("请选择一个电影版本")
         tasks = []
         # Recheck the catalogue and reservations inside the same transaction.
         entries = [{**e, "state": "missing", "reason": ""} if e["state"] == "missing" else e for e in preview.result["entries"]]
-        for entry in availability(db, target, entries):
+        for entry in availability(db, target, entries, recover=True):
             if entry["id"] in ids and entry["state"] == "missing":
                 task, _ = enqueue_website_episode(db, target, entry)
                 tasks.append(task.id)
@@ -1124,6 +1251,30 @@ async def rule_catalog(refresh: bool = False):
     return await get_catalog(refresh)
 
 
+@router.post("/rules/sources/import")
+async def import_sources(data: dict = Body(...)):
+    from .vod import install_sources
+    document = data.get("document")
+    if document is None and data.get("url"):
+        document = await read_json(data["url"])
+    with session() as db:
+        return install_sources(db, document)
+
+
+@router.post("/rules/sources/test")
+async def test_source(data: dict = Body(...)):
+    document = data.get("document", {})
+    validate_rule(document)
+    query = str(data.get("q", "测试")).strip()
+    if not query or len(query) > 200:
+        raise ValueError("请输入 1–200 个字符的搜索词")
+    try:
+        items = await asyncio.wait_for(resource_provider(document).search(query), timeout=20)
+    except TimeoutError:
+        raise ValueError("来源搜索超时") from None
+    return {"count": len(items)}
+
+
 @router.post("/rules/catalog/install")
 async def install_catalog_rule(data: dict = Body(...)):
     return row(await install_from_catalog(str(data.get("name", ""))))
@@ -1150,21 +1301,23 @@ async def search_rule(identity: str, q: str):
         rule = get(db, Rule, identity)
     if not rule.enabled:
         raise ValueError("该规则已停用")
-    return await KazumiProvider(rule.document).search(q)
+    return await resource_provider(rule.document).search(q)
 
 
 @router.get("/rules/{identity}/chapters")
 async def rule_chapters(identity: str, source: str):
     with session() as db:
         rule = get(db, Rule, identity)
-    return await KazumiProvider(rule.document).chapters(source)
+    if not rule.enabled:
+        raise ValueError("来源已停用")
+    return await resource_provider(rule.document).chapters(source)
 
 
 @router.post("/rules/{identity}/resolve")
 async def resolve_rule(identity: str, data: dict = Body(...)):
     with session() as db:
         rule = get(db, Rule, identity)
-    return await KazumiProvider(rule.document).resolve(data["url"])
+    return await resource_provider(rule.document).resolve(data["url"])
 
 
 @router.get("/settings")

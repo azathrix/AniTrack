@@ -121,7 +121,7 @@ async def test_cleanup_keeps_file_and_history_and_remote_failure_stays_visible(c
 async def test_completion_is_once_and_website_follow_starts_after_current_episode(client, media_fixture):
     data = website_fixture(media_fixture)
     snapshot = AsyncMock(return_value=chapters(1, 2, 3))
-    with patch("app.websites.KazumiProvider.chapters", new=snapshot):
+    with patch("app.resources.KazumiProvider.chapters", new=snapshot):
         preview = client.post("/api/v1/completion/preview", json=data).json()
         assert [e["state"] for e in preview["entries"]] == ["collected", "missing", "missing"]
         follow_body = {"kind": "kazumi", "work_id": data["work_id"], "library_id": data["library_id"], "season": 1,
@@ -159,7 +159,7 @@ async def test_follow_finishes_only_after_final_site_episode(client, media_fixtu
     body = {"kind": "kazumi", "work_id": data["work_id"], "library_id": data["library_id"], "season": 1,
         "binding": {k: v for k, v in data.items() if k not in {"work_id", "library_id", "season"}}}
     snapshot = AsyncMock(return_value=chapters(1, 2))
-    with patch("app.websites.KazumiProvider.chapters", new=snapshot):
+    with patch("app.resources.KazumiProvider.chapters", new=snapshot):
         follow = client.post("/api/v1/subscriptions", json=body).json()
         with session() as db:
             set_setting(db, "airing:" + data["work_id"], {"1": {"ended": True, "final_episode": 3}})
@@ -178,10 +178,10 @@ def test_follow_cancel_and_reenable_reuses_record(client, media_fixture):
     data = website_fixture(media_fixture)
     body = {"kind": "kazumi", "work_id": data["work_id"], "library_id": data["library_id"], "season": 1,
             "binding": {k: v for k, v in data.items() if k not in {"work_id", "library_id", "season"}}}
-    with patch("app.websites.KazumiProvider.chapters", new=AsyncMock(return_value=chapters(1, 2))):
+    with patch("app.resources.KazumiProvider.chapters", new=AsyncMock(return_value=chapters(1, 2))):
         first = client.post("/api/v1/subscriptions", json=body).json()
     assert client.put(f"/api/v1/subscriptions/{first['id']}", json={**body, "binding": first["binding"], "enabled": False}).status_code == 200
-    with patch("app.websites.KazumiProvider.chapters", new=AsyncMock(return_value=chapters(1, 2, 3))):
+    with patch("app.resources.KazumiProvider.chapters", new=AsyncMock(return_value=chapters(1, 2, 3))):
         second = client.post("/api/v1/subscriptions", json=body).json()
     assert first["id"] == second["id"] and second["baseline"] == 3
     work = client.get(f"/api/v1/works/{data['work_id']}").json()
@@ -192,7 +192,7 @@ def test_follow_cancel_and_reenable_reuses_record(client, media_fixture):
 
 def test_failed_initial_snapshot_does_not_create_follow(client, media_fixture):
     data = website_fixture(media_fixture)
-    with patch("app.websites.KazumiProvider.chapters", new=AsyncMock(side_effect=ValueError("来源不可用"))):
+    with patch("app.resources.KazumiProvider.chapters", new=AsyncMock(side_effect=ValueError("来源不可用"))):
         response = client.post("/api/v1/subscriptions", json={"kind": "kazumi", "work_id": data["work_id"],
             "library_id": data["library_id"], "binding": {k: v for k, v in data.items() if k not in {"work_id", "library_id", "season"}}})
     assert response.status_code == 400
@@ -211,14 +211,14 @@ async def test_search_isolates_errors_and_retries_one_source(client, media_fixtu
             raise ValueError("fixture error")
         return [{"title": query, "source": "https://site.test/show/1", "poster": ""}]
     job = client.post("/api/v1/resources/search", json={"q": "作品"}).json()
-    with patch("app.search.KazumiProvider.search", new=search):
+    with patch("app.resources.KazumiProvider.search", new=search):
         await run_job(job["id"])
     groups = client.get(f"/api/v1/resources/search/{job['id']}").json()["result"]["groups"]
     assert [g["state"] for g in groups].count("failed") == 1
     assert sum(len(g["items"]) for g in groups) == 1
     failed = next(g for g in groups if g["state"] == "failed")
     client.post(f"/api/v1/resources/search/{job['id']}/retry", json={"source_id": failed["id"]})
-    with patch("app.search.KazumiProvider.search", new=AsyncMock(return_value=[])) as retry:
+    with patch("app.resources.KazumiProvider.search", new=AsyncMock(return_value=[])) as retry:
         await run_job(job["id"])
         assert retry.await_count == 1
 
