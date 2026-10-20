@@ -12,7 +12,7 @@ from .config import settings
 from .db import session
 from .media import parse_name
 from .models import Feed, Resource, now
-from .network import client, http_url
+from .network import bounded_request, client, http_url
 
 
 def resource_key(uri):
@@ -100,12 +100,9 @@ class KazumiProvider:
         url = http_url(urljoin(self.base, config["url"]))
         body_type = config.get("bodyType", "json")
         async with client() as http:
-            response = await http.request(config.get("method", "GET").upper(), url,
+            response = await bounded_request(http, config.get("method", "GET").upper(), url, message="规则响应超过 8 MB",
                 params=config.get("query"), headers={**self.headers, **config.get("headers", {})},
                 **({"data": config.get("body")} if body_type == "form" else {"json": config.get("body")}))
-            response.raise_for_status()
-            if len(response.content) > 8 * 1024 * 1024:
-                raise ValueError("规则响应超过 8 MB")
             return response
 
     async def search(self, keyword):
@@ -181,10 +178,7 @@ async def resolve_media(url, headers=None, depth=0):
     if re.search(r"\.(?:m3u8|mp4|mkv|webm)(?:\?|$)", url, re.I):
         return {"url": url, "headers": headers, "type": "hls" if ".m3u8" in url.lower() else "http"}
     async with client() as http:
-        response = await http.get(url, headers=headers)
-        response.raise_for_status()
-        if len(response.content) > 8 * 1024 * 1024:
-            raise ValueError("播放页超过 8 MB")
+        response = await bounded_request(http, "GET", url, headers=headers, message="播放页超过 8 MB")
         text = html_entities.unescape(response.text).replace("\\/", "/")
         # A page can contain ad/poster MP4 URLs. Only player source assignments
         # count as evidence; arbitrary media strings are not the selected episode.
@@ -214,10 +208,7 @@ async def refresh_feed(feed_id):
             raise ValueError("RSS 源不存在")
         url = feed.url
     async with client() as http:
-        response = await http.get(url)
-        response.raise_for_status()
-        if len(response.content) > 8 * 1024 * 1024:
-            raise ValueError("RSS 内容超过 8 MB")
+        response = await bounded_request(http, "GET", url, message="RSS 内容超过 8 MB")
         document = feedparser.parse(response.content)
         if document.bozo and not document.entries:
             raise ValueError("RSS 格式无法解析")

@@ -22,6 +22,26 @@ def client(*, internal=False, **kwargs):
                              headers={"User-Agent": settings().user_agent}, **kwargs)
 
 
+async def bounded_request(http, method, url, *, limit=8 * 1024 * 1024, message="响应超过 8 MB", **kwargs):
+    """Limit decoded bytes while streaming, including responses without a length."""
+    headers = {"Accept-Encoding": "identity", **kwargs.pop("headers", {})}
+    async with http.stream(method, url, headers=headers, **kwargs) as response:
+        response.raise_for_status()
+        length = response.headers.get("content-length", "")
+        if response.headers.get("content-encoding", "identity") == "identity" and length.isdecimal() and int(length) > limit:
+            raise ValueError(message)
+        data = bytearray()
+        async for chunk in response.aiter_bytes(64 * 1024):
+            if len(data) + len(chunk) > limit:
+                raise ValueError(message)
+            data.extend(chunk)
+        # The body is already decoded; retaining Content-Encoding would decode
+        # it twice. Preserve the final request URL and text charset for callers.
+        headers = {k: v for k, v in response.headers.items()
+                   if k.lower() not in {"content-encoding", "content-length", "transfer-encoding"}}
+        return httpx.Response(response.status_code, headers=headers, content=bytes(data), request=response.request)
+
+
 def provider_config():
     with session() as db:
         data = get_setting(db, "providers")

@@ -142,8 +142,8 @@ export default function App() {
   const summary = useQuery({
     queryKey: ["summary"],
     queryFn: () => api("/summary"),
-    enabled: !!auth.data?.authenticated,
-    refetchInterval: 10000,
+    enabled: !!auth.data?.authenticated && !watching,
+    refetchInterval: 30000,
   });
   useEffect(() => {
     const fn = () => client.invalidateQueries({ queryKey: ["auth"] });

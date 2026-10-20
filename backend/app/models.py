@@ -244,3 +244,27 @@ class Job(Record):
     attempts: Mapped[int] = mapped_column(default=0)
     updated_at: Mapped[str] = mapped_column(default=now)
 
+
+class PlaybackSession(Base):
+    __tablename__ = "playback_sessions"
+    __table_args__ = (UniqueConstraint("context", "client_session"), {"sqlite_autoincrement": True})
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    context: Mapped[str] = mapped_column(index=True)
+    media_key: Mapped[str]
+    client_session: Mapped[str]
+    closed: Mapped[bool] = mapped_column(default=False)
+
+
+class WatchProgress(Record):
+    __tablename__ = "watch_progress"
+    key: Mapped[str] = mapped_column(unique=True)
+    context: Mapped[str] = mapped_column(index=True)
+    media_key: Mapped[str]
+    position: Mapped[float] = mapped_column(Float)
+    duration: Mapped[float] = mapped_column(Float)
+    completed: Mapped[bool] = mapped_column(Boolean, default=False)
+    selection: Mapped[dict] = mapped_column(JSON)
+    client_session: Mapped[str]
+    sequence: Mapped[int]
+    updated_at: Mapped[str] = mapped_column(default=now, index=True)
+

@@ -35,6 +35,10 @@ async def test_known_download_archives_without_review_and_preserves_target_mappi
     with session() as db:
         db.get(Work, f["work_id"]).kind = kind
         db.get(Library, f["library_id"]).kind = kind
+        if kind == "movie":
+            # This case downloads an uncollected movie; the shared TV fixture's
+            # existing episode must not count as an already collected movie.
+            db.get(MediaFile, f["file_id"]).work_id = None
         # The selected episode is a target number, not a source absolute number.
         db.add(EpisodeMapping(work_id=f["work_id"], source="absolute", source_episode="2", season=5, episode=4))
     identity = submit(client, f, origin=origin, episode=None if kind == "movie" else 2)

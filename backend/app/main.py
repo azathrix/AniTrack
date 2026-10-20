@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import math
 import os
 import secrets
 import sqlite3
@@ -12,16 +13,17 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from argon2.exceptions import VerificationError
-from fastapi import APIRouter, Body, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
 from .config import settings
+from .catalog import missing_episode, work_views
 from .db import get_setting, init_db, session, set_setting
 from .downloaders import adapter, capabilities
 from .jobs import enqueue, worker
-from .media import bind_identity, episode_status, work_ids
+from .media import bind_identity, episode_status
 from .models import (Admin, DownloadTask, Downloader, Episode, EpisodeMapping, ExternalIdentity, Feed,
                      Job, Library, MediaFile, OrganizationPlan, Resource, Rule, Season, Session, Subscription, TorrentPreview, Work, now)
 from .network import client, http_url
@@ -31,14 +33,15 @@ from .paths import checked_path
 from .playback import router as playback_router
 from .providers import Bangumi, PROVIDERS, metadata_source, save_metadata
 from .resources import KazumiProvider, validate_rule
-from .review import file_views
+from .review import count_pending, file_views
 from .rule_catalog import get_catalog, install_document, install_from_catalog, read_json, rule_url
 from .rss import router as rss_router
-from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, LibraryInput, LoginInput, OrganizationCleanupInput, SubscriptionInput, WebsiteInput, WorkView
+from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, LibraryInput, LoginInput, OrganizationCleanupInput, SubscriptionInput, WebsiteInput, WorkView, WorksPage
 from .security import decrypt, encrypt, hasher, new_session, require_admin
 from .subscriptions import preview_subscription
 from .transfers import assert_download_idle, enqueue_download
 from .upscale import router as upscale_router
+from .watch_progress import router as watch_progress_router
 
 
 @asynccontextmanager
@@ -170,7 +173,7 @@ def summary():
     with session() as db:
         return {"works": db.scalar(select(func.count()).select_from(Work)),
             "files": db.scalar(select(func.count()).select_from(MediaFile)),
-            "pending": sum(item["needs_attention"] for item in file_views(db)),
+            "pending": count_pending(db),
             "downloads": db.scalar(select(func.count()).select_from(DownloadTask).where(DownloadTask.state.in_(["queued", "downloading"]))),
             "subscriptions": db.scalar(select(func.count()).select_from(Subscription).where(Subscription.enabled.is_(True))),
             "libraries": db.scalar(select(func.count()).select_from(Library))}
@@ -242,21 +245,14 @@ def check_directory(data: dict = Body(...)):
 
 
 def work_view(db, work):
-    data = row(work)
-    data["external_ids"] = work_ids(db, work.id)
-    statuses = episode_status(db, work.id)
-    data["total"] = len(statuses)
-    data["collected"] = sum(e["state"] == "collected" for e in statuses)
-    data["missing"] = sum(e["state"] == "missing" for e in statuses)
-    data["file_count"] = db.scalar(select(func.count()).select_from(MediaFile).where(MediaFile.work_id == work.id, MediaFile.state != "missing"))
-    data["subscribed"] = bool(db.scalar(select(Subscription).where(Subscription.work_id == work.id, Subscription.enabled.is_(True))))
-    return data
+    return work_views(db, [work])[0]
 
 
-@router.get("/works", response_model=list[WorkView])
-def works(q: str = "", kind: str = "", status: str = "", library_id: str = ""):
+@router.get("/works", response_model=list[WorkView] | WorksPage)
+def works(q: str = "", kind: str = "", status: str = "", library_id: str = "",
+          page: int = Query(default=0, ge=0), page_size: int = Query(default=24, ge=1, le=100)):
     with session() as db:
-        query = select(Work).order_by(Work.created_at.desc())
+        query = select(Work).order_by(Work.created_at.desc(), Work.id.desc())
         if q:
             query = query.where(Work.title.contains(q) | Work.original_title.contains(q))
         if kind:
@@ -266,12 +262,20 @@ def works(q: str = "", kind: str = "", status: str = "", library_id: str = ""):
                 MediaFile.work_id == Work.id, MediaFile.library_id == library_id, MediaFile.state != "missing",
             ).exists()
             query = query.where((Work.library_id == library_id) | files_in_library)
-        result = [work_view(db, work) for work in db.scalars(query)]
         if status == "missing":
-            result = [r for r in result if r["missing"]]
+            query = query.where(select(Episode.id).where(Episode.work_id == Work.id, missing_episode()).exists())
         elif status == "unmatched":
-            result = [r for r in result if not r["confirmed"]]
-        return result
+            query = query.where(Work.confirmed.is_(False))
+        if page:
+            total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
+            page = min(page, max(1, math.ceil(total / page_size)))
+            query = query.offset((page - 1) * page_size).limit(page_size)
+        result = work_views(db, list(db.scalars(query)))
+        if not page:
+            return result
+        updating = db.scalar(select(Job.id).where(Job.kind.in_(["scan", "organize", "archive", "download", "refresh_metadata"]),
+            Job.state.in_(["queued", "running"])).limit(1)) is not None
+        return {"items": result, "page": page, "page_size": page_size, "total": total, "updating": updating}
 
 
 @router.get("/works/{identity}")
@@ -1278,6 +1282,7 @@ async def image_proxy(url: str):
 
 app.include_router(upscale_router)
 app.include_router(playback_router)
+app.include_router(watch_progress_router)
 app.include_router(rss_router)
 app.include_router(router)
 

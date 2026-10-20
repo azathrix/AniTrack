@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
@@ -13,18 +13,26 @@ export default function PlaybackPage() {
   const [params] = useSearchParams(), location = useLocation(), navigate = useNavigate();
   const workId = params.get("work") || "", title = params.get("title") || "";
   const storageKey = `anitrick:watch:${workId || params.get("subject") || title}`;
+  const progress = useQuery({ queryKey: ["watch-progress", storageKey],
+    queryFn: () => api<Row>(`/playback/progress/state?context=${encodeURIComponent(storageKey)}`),
+    retry: false, staleTime: 0, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false });
   function back() {
     if (location.state?.returnTo) navigate(-1);
     else navigate(workId ? "/" : "/discover", { replace: true });
   }
-  return <WatchScreen work={{ id: workId, title }} storageKey={storageKey} onBack={back} />;
+  if (progress.isLoading) return <main className="watch-page"><Loading /></main>;
+  const saved = progress.data?.progress;
+  return <WatchScreen key={storageKey} work={{ id: workId, title, subject: params.get("subject") || "", poster: saved?.selection?.poster || "", kind: saved?.selection?.kind || "" }} storageKey={storageKey} savedSelection={saved?.selection} generation={progress.data?.generation || 0} localFallback={!!progress.error} onBack={back} />;
 }
 
-function WatchScreen({ work, storageKey, onBack }: { work: Row; storageKey: string; onBack: () => void }) {
+function WatchScreen({ work, storageKey, savedSelection, generation, localFallback, onBack }: { work: Row; storageKey: string; savedSelection?: Row; generation: number; localFallback: boolean; onBack: () => void }) {
+  const lastGeneration = useRef(generation);
   const workId = work.id;
   const detail = useQuery({ queryKey: ["work", workId], queryFn: () => api<Row>(`/works/${workId}`), enabled: !!workId });
   const [resume] = useState<Row>(() => {
-    try { return JSON.parse(sessionStorage.getItem(storageKey) || "null") || {}; } catch { return {}; }
+    if (savedSelection) return savedSelection;
+    if (!localFallback) return {};
+    try { return JSON.parse(localStorage.getItem(storageKey) || sessionStorage.getItem(storageKey) || "null") || {}; } catch { return {}; }
   });
   const [initialized, setInitialized] = useState(false), [searching, setSearching] = useState(false);
   const [source, setSource] = useState<Row | null>(resume.source || null), [mode, setMode] = useState(resume.mode || "local");
@@ -60,8 +68,8 @@ function WatchScreen({ work, storageKey, onBack }: { work: Row; storageKey: stri
   const selected = episodes[episode], currentPage = Math.min(page, Math.max(1, Math.ceil(episodes.length / 20)));
   useEffect(() => {
     if (!initialized) return;
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ mode, source, season, road, episodeKey, page })); } catch { /* Optional session history. */ }
-  }, [initialized, storageKey, mode, source, season, road, episodeKey, page]);
+    try { localStorage.setItem(storageKey, JSON.stringify({ mode, source, season, road, episodeKey: selected?.id || selected?.url || episodeKey, page })); } catch { /* Server progress remains available. */ }
+  }, [initialized, storageKey, mode, source, season, road, episodeKey, page, selected?.id, selected?.url]);
   const selection = !initialized || searching || !selected ? "" : JSON.stringify(mode === "local" ? { file: selected.id } : {
     rule_id: source!.rule_id, source: source!.source, road, road_name: roads.data?.[road]?.name, episode, episode_url: selected.url,
   });
@@ -98,7 +106,10 @@ function WatchScreen({ work, storageKey, onBack }: { work: Row; storageKey: stri
     {detail.error && !initialized ? <div className="watch-message"><ErrorState error={detail.error} retry={() => detail.refetch()} /></div> : !initialized ? <div className="watch-message"><Loading /></div> : searching ? <section className="watch-search"><h2>选择来源</h2><SourceSearch title={title === "播放" ? "" : title} onSelect={pick} /></section> : <div className="watch-layout">
       <section className="watch-main" aria-label="播放">
         <div className="watch-stage">
-          {playing ? <VideoPlayer url={playing.url} type={playing.type} storageKey={playing.key} onError={setError} /> : <div className="playback-placeholder" role="status">{resolving ? "解析中…" : error ? "暂时无法播放" : "等待选集"}</div>}
+          {playing ? <VideoPlayer url={playing.url} type={playing.type} storageKey={playing.key} contextKey={storageKey}
+            initialGeneration={lastGeneration.current} onRegistered={id => { lastGeneration.current = id; }}
+            selection={{ mode, source, season, road, episodeKey: selected?.id || selected?.url || episodeKey, page,
+              work_id: workId, subject: work.subject, title, poster: detail.data?.poster || source?.poster || work.poster || "", kind: detail.data?.kind || source?.kind || work.kind || "", episode_title: selected?.title || "" }} onError={setError} /> : <div className="playback-placeholder" role="status">{resolving ? "解析中…" : error ? "暂时无法播放" : "等待选集"}</div>}
         </div>
         {error && <div className="playback-error" role="alert"><span>{error}</span><Button variant="outline" size="sm" onClick={() => setRetry(value => value + 1)}>重试</Button></div>}
         <div className="watch-now"><div><h2>{selected?.title || "播放"}</h2>{mode === "website" && source?.rule_name && <span>{source.rule_name}</span>}</div>

@@ -18,6 +18,49 @@ async function fixtureFor(page: Page, scope: string) {
   return result;
 }
 
+for (const mode of ["local", "website"]) test(`${mode} 进度保存到 NAS，空白浏览器恢复选集和时间`, async ({ page, browser }, info) => {
+  await authenticate(page);
+  const fixture = await fixtureFor(page, `${info.project.name}-resume-${mode}`);
+  const watch = `/watch?work=${fixture.work_id}&title=${encodeURIComponent(fixture.title)}`;
+  await page.goto(watch);
+  await plays(page);
+  if (mode === "local") await page.getByLabel("季", { exact: true }).selectOption("2");
+  else {
+    await page.getByRole("button", { name: "在线播放", exact: true }).click();
+    const group = page.locator(".source-section").filter({ has: page.getByRole("heading", { name: fixture.source, exact: true }) });
+    await group.locator(".source-card").click();
+    await plays(page);
+    await page.getByRole("button", { name: "第2集", exact: true }).click();
+  }
+  const video = await plays(page);
+  await video.evaluate((v: HTMLVideoElement) => { v.pause(); v.currentTime = 6; });
+  const progressURL = `/api/v1/playback/progress?context=${encodeURIComponent(`anitrick:watch:${fixture.work_id}`)}`;
+  await expect.poll(async () => (await (await page.request.get(progressURL)).json())?.position).toBeGreaterThanOrEqual(6);
+  const saved = await (await page.request.get(progressURL)).json();
+  expect(saved.selection.mode).toBe(mode);
+  await page.getByRole("button", { name: "返回", exact: true }).click();
+  const context = await browser.newContext({ baseURL: "http://127.0.0.1:8099", viewport: info.project.use.viewport,
+    isMobile: info.project.use.isMobile, hasTouch: info.project.use.hasTouch });
+  try {
+    await context.addCookies(await page.context().cookies());
+    const fresh = await context.newPage();
+    await fresh.goto("/");
+    expect(await fresh.evaluate(key => localStorage.getItem(`anitrick:playback:${key}`), saved.media_key)).toBeNull();
+    await fresh.goto(watch);
+    if (mode === "local") await expect(fresh.getByLabel("季", { exact: true })).toHaveValue("2");
+    else await expect(fresh.getByRole("button", { name: "第2集", exact: true })).toHaveAttribute("aria-current", "true");
+    const restored = fresh.locator(".video-player video");
+    await expect(restored).toBeVisible();
+    await expect.poll(() => restored.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThanOrEqual(6);
+    await restored.evaluate((v: HTMLVideoElement) => { v.muted = true; v.currentTime = v.duration - 0.3; return v.play(); });
+    await expect.poll(async () => (await (await fresh.request.get(progressURL)).json())?.completed).toBe(true);
+    await fresh.reload();
+    const replay = fresh.locator(".video-player video");
+    await expect.poll(() => replay.evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThan(1);
+    expect(await replay.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeLessThan(5);
+  } finally { await context.close(); }
+});
+
 test("独立播放页搜索 HTTP / HLS、刷新选集与返回，不创建下载", async ({ page }, info) => {
   await authenticate(page);
   const response = await page.request.post(`/fixtures/playback/${info.project.name}`);
@@ -25,7 +68,7 @@ test("独立播放页搜索 HTTP / HLS、刷新选集与返回，不创建下载
   const fixture = await response.json();
   const worksBefore = await (await page.request.get("/api/v1/works")).json();
   const downloadsBefore = await (await page.request.get("/api/v1/downloads")).json();
-  await page.route("**/api/v1/discover?*", route => route.fulfill({ json: [{ external_id: "playback", title: fixture.title, kind: "tv" }] }));
+  await page.route("**/api/v1/discover?*", route => route.fulfill({ json: [{ external_id: `playback-${info.project.name}`, title: fixture.title, kind: "tv" }] }));
   await page.goto("/discover");
   const card = page.locator(".work-card");
   await card.hover();

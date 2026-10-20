@@ -105,3 +105,11 @@ class WorkView(BaseModel):
     missing: int = 0
     subscribed: bool = False
 
+
+class WorksPage(BaseModel):
+    items: list[WorkView]
+    page: int
+    page_size: int
+    total: int
+    updating: bool
+

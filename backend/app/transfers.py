@@ -50,14 +50,19 @@ def enqueue_download(db, data: DownloadInput):
     auto_organize = validate_download(db, data)
     key = resource_key(data.uri)
     episode_key = f"{data.work_id}:{data.season}:{data.episode}" if data.work_id and data.season is not None and data.episode is not None else None
+    movie = bool(data.work_id and db.get(Work, data.work_id).kind == "movie")
+    if movie:
+        episode_key = f"{data.work_id}:movie"
     existing = db.scalar(select(DownloadTask).where(DownloadTask.resource_key == key))
     if not existing and episode_key:
         existing = db.scalar(select(DownloadTask).where(DownloadTask.episode_key == episode_key))
     if not existing and episode_key and data.origin != "manual":
         # Automated sources retain failed/cancelled history; recovery belongs to
         # the original task instead of creating a new task at every check.
-        existing = db.scalar(select(DownloadTask).where(DownloadTask.work_id == data.work_id,
-            DownloadTask.season == data.season, DownloadTask.episode == data.episode))
+        query = select(DownloadTask).where(DownloadTask.work_id == data.work_id)
+        if not movie:
+            query = query.where(DownloadTask.season == data.season, DownloadTask.episode == data.episode)
+        existing = db.scalar(query)
     if existing:
         return existing, False
     if data.work_id and data.episode is not None:
@@ -70,6 +75,8 @@ def enqueue_download(db, data: DownloadInput):
         details={"resource_type": data.resource_type, "headers_secret": encrypt(data.headers), "selected_files": data.selected_files,
                  "rule_id": data.rule_id, "origin": data.origin, "auto_organize": auto_organize,
                  "episode_end": data.episode_end, "builtin": data.builtin})
+    if movie:
+        reserve_episode(db, task)
     db.add(task)
     db.flush()
     db.add(Job(kind="download", payload={"task_id": task.id}))
@@ -77,6 +84,16 @@ def enqueue_download(db, data: DownloadInput):
 
 
 def reserve_episode(db, task):
+    work = db.get(Work, task.work_id) if task.work_id else None
+    if work and work.kind == "movie":
+        if db.scalar(select(MediaFile.id).where(MediaFile.work_id == work.id, MediaFile.state != "missing").limit(1)):
+            raise ValueError("该电影已经入库")
+        # Also cover older active movie tasks created without an episode key.
+        if db.scalar(select(DownloadTask.id).where(DownloadTask.work_id == work.id, DownloadTask.id != task.id,
+                DownloadTask.state.not_in(["failed", "cancelled"])).limit(1)):
+            raise ValueError("该电影已有其他下载任务，请先处理现有任务")
+        task.episode_key = f"{work.id}:movie"
+        return
     if task.work_id and task.season is not None and task.episode is not None:
         key = f"{task.work_id}:{task.season}:{task.episode}"
         if db.scalar(select(DownloadTask).where(DownloadTask.episode_key == key, DownloadTask.id != task.id)):
@@ -154,12 +171,12 @@ async def dispatch_download(task_id, report):
             raise ValueError("未选择下载器；HTTP 直链请选择 aria2，只有 HLS 可以使用内置下载")
         if uri.startswith(("http://", "https://")) and ".torrent" not in urlsplit(uri).path.lower() and downloader.kind != "aria2":
             # Some RSS enclosure URLs do not end in .torrent; transfer their torrent bytes.
-            from .network import client
+            from .network import bounded_request, client
             import base64
             async with client() as http:
-                response = await http.get(uri, headers=headers)
-                response.raise_for_status()
-                if len(response.content) > 8 * 1024 * 1024 or not response.content.startswith(b"d"):
+                response = await bounded_request(http, "GET", uri, headers=headers,
+                    message="种子响应超过 8 MB；HTTP 媒体直链请选择 aria2 下载器")
+                if not response.content.startswith(b"d"):
                     raise ValueError("HTTP 媒体直链请选择 aria2 下载器")
                 uri = "torrent:" + base64.b64encode(response.content).decode()
     async with adapter(downloader) as remote:

@@ -44,6 +44,8 @@ def init_db():
                     source.backup(target)
     command.upgrade(migration, "head")
     SessionLocal = sessionmaker(engine, expire_on_commit=False)
+    from .review import configure_count_cache
+    configure_count_cache(SessionLocal)
 
 
 @contextmanager

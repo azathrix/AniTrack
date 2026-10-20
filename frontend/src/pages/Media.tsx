@@ -20,7 +20,7 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
-import { api, post, put, type Row, type Work } from "../api";
+import { api, post, put, type Row, type Work, type LibraryPageResult } from "../api";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { ActionMenu } from "../components/ui/action-menu";
@@ -54,22 +54,32 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
     { run, busy } = useAction();
   const q = params.get("q") || "",
     libraryId = params.get("library") || "",
+    page = Math.max(1, Math.min(1000000, Math.floor(Number(params.get("page")) || 1))),
     works = useQuery({
-      queryKey: ["works", q, libraryId, status],
+      queryKey: ["works", "page", q, libraryId, status, page],
       queryFn: () =>
-        api<Work[]>(
-          `/works?q=${encodeURIComponent(q)}&library_id=${encodeURIComponent(libraryId)}&status=${status}`,
+        api<LibraryPageResult | Work[]>(
+          `/works?q=${encodeURIComponent(q)}&library_id=${encodeURIComponent(libraryId)}&status=${status}&page=${page}`,
         ),
-      refetchInterval: 10000,
+      refetchInterval: query => query.state.data && !Array.isArray(query.state.data) && query.state.data.updating ? 3000 : 60000,
     });
   const { data: libraries = [] } = useQuery({
     queryKey: ["libraries"],
     queryFn: () => api<Row[]>("/libraries"),
   });
   const [libraryPicker, setLibraryPicker] = useState(false);
-  const items = works.data || [];
+  const pagination = works.data && !Array.isArray(works.data) ? works.data : undefined;
+  const items = Array.isArray(works.data) ? works.data : pagination?.items || [];
+  const total = pagination?.total ?? items.length;
+  function changePage(value: number) {
+    const next = new URLSearchParams(params);
+    if (value > 1) next.set("page", String(value));
+    else next.delete("page");
+    setParams(next);
+  }
   function selectLibrary(id: string) {
     const next = new URLSearchParams(params);
+    next.delete("page");
     if (id) next.set("library", id);
     else next.delete("library");
     setParams(next);
@@ -114,7 +124,7 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
       <div className="section-toolbar">
         <div className="tabs library-tabs" role="tablist" aria-label="媒体库">
           <button role="tab" aria-selected={!libraryId} className={!libraryId ? "active" : ""} onClick={() => selectLibrary("")}>
-            全部作品 {!libraryId && works.data && <span>{items.length}</span>}
+            全部作品 {!libraryId && works.data && <span>{total}</span>}
           </button>
           {libraries.map((library) => (
             <button
@@ -125,7 +135,7 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
               onClick={() => selectLibrary(library.id)}
             >
               {library.name}
-              {libraryId === library.id && works.data && <span>{items.length}</span>}
+              {libraryId === library.id && works.data && <span>{total}</span>}
             </button>
           ))}
         </div>
@@ -133,7 +143,7 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
           <select
             aria-label="媒体状态"
             value={status}
-            onChange={(e) => setStatus(e.target.value)}
+            onChange={(e) => { setStatus(e.target.value); changePage(1); }}
           >
             <option value="">所有状态</option>
             <option value="missing">待补全</option>
@@ -233,6 +243,7 @@ export function LibraryPage({ onOpen }: { onOpen: (id: string) => void }) {
           ))}
         </div>
       )}
+      {pagination && <Pagination page={pagination.page} total={pagination.total} size={pagination.page_size} onChange={changePage} />}
       <Dialog
         title="扫描媒体库"
         open={libraryPicker}

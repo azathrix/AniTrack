@@ -1,15 +1,86 @@
 """Build the manual-review queue independently from the media catalogue."""
 from pathlib import Path
+from threading import Lock
 
-from sqlalchemy import select
+from sqlalchemy import event, inspect, select
+from sqlalchemy.orm import load_only
 
-from .models import DownloadTask, Library, MediaFile, OrganizationPlan, Work
+from .models import DownloadTask, Job, Library, MediaFile, OrganizationPlan, Work
 from .organization_history import plan_jobs
 
 
-def file_views(db):
-    works = {work.id: work for work in db.scalars(select(Work))}
-    libraries = {library.id: library for library in db.scalars(select(Library))}
+def configure_count_cache(factory):
+    # Shared only by sessions of this database/process. Failed transactions
+    # never publish counts; progress-only writes do not invalidate the badge.
+    cache = {"revision": 0, "value": None, "lock": Lock()}
+    factory.configure(info={"review_count": cache})
+    fields = {Work: ("confirmed", "kind"), Library: ("kind",),
+        MediaFile: ("work_id", "library_id", "state", "error", "season", "episode"),
+        DownloadTask: ("state", "error", "details"), OrganizationPlan: ("state", "entries", "created_at"),
+        Job: ("state", "kind", "payload", "created_at")}
+
+    def relevant(item):
+        return type(item) in fields and (not isinstance(item, Job) or item.kind in {"organize", "archive"})
+
+    def changed(item, key):
+        history = inspect(item).attrs[key].history
+        if not history.has_changes():
+            return False
+        if isinstance(item, DownloadTask) and key == "details" and history.deleted:
+            return history.deleted[0].get("file_ids", []) != item.details.get("file_ids", [])
+        if isinstance(item, OrganizationPlan) and key == "entries" and history.deleted:
+            return [(e["file_id"], e.get("status")) for e in history.deleted[0]] != [
+                (e["file_id"], e.get("status")) for e in item.entries]
+        return True
+
+    @event.listens_for(factory, "after_flush")
+    def flushed(db, _):
+        if any(relevant(item) for item in db.new | db.deleted) or any(
+                relevant(item) and any(changed(item, key) for key in fields[type(item)]) for item in db.dirty):
+            db.info["review_changed"] = True
+
+    @event.listens_for(factory, "do_orm_execute")
+    def bulk_write(state):
+        if (state.is_update or state.is_delete or state.is_insert) and state.bind_mapper and state.bind_mapper.class_ in fields:
+            state.session.info["review_changed"] = True
+
+    @event.listens_for(factory, "after_commit")
+    def committed(db):
+        if db.info.pop("review_changed", False):
+            with cache["lock"]:
+                cache["revision"] += 1
+                cache["value"] = None
+
+    @event.listens_for(factory, "after_rollback")
+    def rolled_back(db):
+        db.info.pop("review_changed", None)
+
+
+def count_pending(db):
+    db.flush()
+    cache = db.info.get("review_count")
+    if not cache or db.info.get("review_changed"):
+        return file_views(db, count_only=True)
+    with cache["lock"]:
+        revision, value = cache["revision"], cache["value"]
+    if value is not None:
+        return value
+    value = file_views(db, count_only=True)
+    with cache["lock"]:
+        if revision == cache["revision"]:
+            cache["value"] = value
+    return value
+
+
+def file_views(db, *, count_only=False):
+    works_query, libraries_query, files_query = select(Work), select(Library), select(MediaFile)
+    if count_only:
+        works_query = works_query.options(load_only(Work.id, Work.kind, Work.confirmed))
+        libraries_query = libraries_query.options(load_only(Library.id, Library.kind))
+        files_query = files_query.options(load_only(MediaFile.id, MediaFile.work_id, MediaFile.library_id,
+            MediaFile.state, MediaFile.error, MediaFile.season, MediaFile.episode))
+    works = {work.id: work for work in db.scalars(works_query)}
+    libraries = {library.id: library for library in db.scalars(libraries_query)}
     plans = {}
     jobs = plan_jobs(db)
     for plan in db.scalars(select(OrganizationPlan).order_by(OrganizationPlan.created_at.desc())):
@@ -23,7 +94,8 @@ def file_views(db):
     downloads = {identity: task for task in db.scalars(select(DownloadTask).where(
         DownloadTask.state.not_in(["archived", "cancelled"]))) for identity in task.details.get("file_ids", [])}
     result = []
-    for media in db.scalars(select(MediaFile).order_by(MediaFile.created_at.desc())):
+    count = 0
+    for media in db.scalars(files_query.order_by(MediaFile.created_at.desc())):
         work, library = works.get(media.work_id), libraries.get(media.library_id)
         kind = work.kind if work else library.kind if library else "tv"
         plan, entry = plans.get(media.id, (None, {}))
@@ -60,11 +132,15 @@ def file_views(db):
                 state, reason = "matched", "下载已完成，等待确认归档"
         elif plan and plan.state in {"preview", "running"}:
             state, reason = "matched", "已手动预览，等待确认或完成归档"
+        needs_attention = bool(state) and not (job and job.kind == "archive" and job.state in {"queued", "running"})
+        if count_only:
+            count += bool(needs_attention)
+            continue
         result.append({**{column.name: getattr(media, column.name) for column in media.__table__.columns},
             "kind": kind, "work_title": work.title if work else Path(media.path).stem,
             "work_poster": work.poster if work else "", "work_year": work.year if work else None,
             "organization_job": {"id": job.id, "state": job.state} if job and unfinished else None,
             "attention_state": state, "attention_reason": reason,
-            "needs_attention": bool(state) and not (job and job.kind == "archive" and job.state in {"queued", "running"}),
+            "needs_attention": needs_attention,
             "issue": state if state in {"conflict", "failed"} else "", "error": reason or media.error})
-    return result
+    return count if count_only else result
