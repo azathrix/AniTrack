@@ -9,6 +9,7 @@ from guessit import guessit
 from sqlalchemy import select
 
 from .db import session
+from .identities import bind_season_identity, find_identity
 from .models import DownloadTask, Downloader, Episode, ExternalIdentity, Library, MediaFile, Season, Work, now
 from .nfo import read_nfo
 from .paths import checked_path, map_remote_path
@@ -67,10 +68,11 @@ def bind_identity(db, work: Work, provider: str, external_id: str):
         raise ValueError("不支持的元数据提供方")
     if not re.fullmatch(r"tt\d+" if provider == "imdb" else r"\d+", str(external_id)):
         raise ValueError(f"{provider} ID 格式不正确")
-    existing = db.scalar(select(ExternalIdentity).where(ExternalIdentity.provider == provider,
-        ExternalIdentity.kind == work.kind, ExternalIdentity.scope == "work", ExternalIdentity.external_id == str(external_id)))
+    existing = find_identity(db, provider, external_id, work.kind)
     if existing and existing.work_id != work.id:
         raise ValueError("该外部 ID 已绑定另一作品，请先修正原有绑定")
+    if existing and existing.scope == "season":
+        return
     current = db.scalar(select(ExternalIdentity).where(ExternalIdentity.work_id == work.id,
         ExternalIdentity.scope == "work", ExternalIdentity.provider == provider))
     if current:
@@ -164,11 +166,13 @@ async def scan_library(library_id: str, report):
         error = ""
         local = {}
         show = {}
+        season_info = {}
         try:
             local = read_nfo(path.with_suffix(".nfo"))
             if kind == "movie":
                 show = local or read_nfo(path.parent / "movie.nfo")
             else:
+                season_info = read_nfo(path.parent / "season.nfo")
                 for parent in [path.parent, *path.parent.parents]:
                     if not parent.is_relative_to(root):
                         break
@@ -188,12 +192,19 @@ async def scan_library(library_id: str, report):
             if len(valid_ids) != len(ids):
                 error = error or "NFO 中有无法识别的外部 ID，请检查作品匹配"
             ids = valid_ids
+            season_ids = {provider: str(value) for provider, value in season_info.get("ids", {}).items()
+                if provider in {"tmdb", "bangumi"} and str(value).isdigit()}
             if not work:
                 for provider, external in ids.items():
-                    identity = db.scalar(select(ExternalIdentity).where(ExternalIdentity.provider == provider,
-                        ExternalIdentity.external_id == external, ExternalIdentity.kind == kind, ExternalIdentity.scope == "work"))
+                    identity = find_identity(db, provider, external, kind)
                     if identity:
                         work = db.get(Work, identity.work_id)
+                        break
+            if not work:
+                for provider, external in season_ids.items():
+                    known = db.scalar(select(Season).where(Season.external_ids[provider].as_string() == external))
+                    if known:
+                        work = db.get(Work, known.work_id)
                         break
             if not work and not ids and bindings.get(parsed["folder_key"]):
                 work = db.get(Work, bindings[parsed["folder_key"]])
@@ -207,7 +218,7 @@ async def scan_library(library_id: str, report):
                 local_poster = next((str(parent / ("poster" + ext)) for parent in [path.parent, path.parent.parent]
                     for ext in [".jpg", ".png", ".webp"] if (parent / ("poster" + ext)).exists()), "")
                 work = Work(title=title, kind=kind, year=year, library_id=library_id,
-                    overview=show.get("plot", ""), poster=local_poster, confirmed=bool(ids))
+                    overview=show.get("plot", ""), poster=local_poster, confirmed=bool(ids or season_ids))
                 db.add(work)
                 db.flush()
                 for provider, external in ids.items():
@@ -227,8 +238,13 @@ async def scan_library(library_id: str, report):
             else:
                 bindings[parsed["folder_key"]] = None
             if current.episode is not None and current.season is not None:
-                if not db.scalar(select(Season).where(Season.work_id == work.id, Season.number == current.season)):
-                    db.add(Season(work_id=work.id, number=current.season))
+                season = db.scalar(select(Season).where(Season.work_id == work.id, Season.number == current.season))
+                if not season:
+                    season = Season(work_id=work.id, number=current.season)
+                    db.add(season)
+                    db.flush()
+                for provider, external in season_ids.items():
+                    bind_season_identity(db, work, season, provider, external)
                 for number in range(current.episode, (current.episode_end or current.episode) + 1):
                     if not db.scalar(select(Episode).where(Episode.work_id == work.id, Episode.season == current.season, Episode.number == number)):
                         db.add(Episode(work_id=work.id, season=current.season, number=number, title=local.get("title", ""), air_date=local.get("aired") or None))

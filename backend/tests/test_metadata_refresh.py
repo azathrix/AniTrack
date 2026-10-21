@@ -27,8 +27,10 @@ async def test_bangumi_only_import_refresh_and_manual_protection(client, media_f
     assert response.status_code == 200, response.text
     identity = response.json()["id"]
     work = client.get(f"/api/v1/works/{identity}").json()
-    assert work["external_ids"] == {"bangumi": "98765"}
-    assert {(e["season"], e["number"]) for e in work["episodes"]} == {(2, 1), (2, 2), (0, 1)}
+    assert work["external_ids"] == {}
+    assert work["seasons"][0]["external_ids"] == {"bangumi": "98765"}
+    assert {(e["season"], e["number"]) for e in work["episodes"]} == {(2, 1), (2, 2)}
+    assert any(e["type"] == 1 for e in work["season_sources"]["2"]["episodes"])
     assert work["metadata_source"]["provider"] == "bangumi"
     assert client.put(f"/api/v1/works/{identity}", json={"title": "人工标题"}).status_code == 200
     with session() as db:

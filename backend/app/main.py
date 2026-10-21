@@ -34,7 +34,8 @@ from .organization_history import cleanup_history, history_entries
 from .paths import checked_path
 from .pagination import group_rows, task_page, task_selection
 from .playback import router as playback_router
-from .providers import Bangumi, PROVIDERS, metadata_source, save_metadata
+from .providers import Bangumi, PROVIDERS, gather_metadata, metadata_requests, metadata_source, save_metadata
+from .identities import find_identity, grouping_matches, series_index
 from .resources import resource_provider, validate_rule
 from .review import count_pending, file_views
 from .rule_catalog import get_catalog, install_document, install_from_catalog, read_json, rule_url
@@ -295,6 +296,7 @@ def work_detail(identity: str, compact: bool = False):
             "subscriptions": [row(s) for s in db.scalars(select(Subscription).where(Subscription.work_id == identity, Subscription.kind == "kazumi"))],
             "metadata_source": metadata_source(db, identity), "metadata_refresh": get_setting(db, "metadata_refresh:" + identity),
             "source_episodes": get_setting(db, "source_episodes:" + identity + ":bangumi").get("episodes", []),
+            "season_sources": get_setting(db, "source_episodes:" + identity + ":bangumi").get("subjects", {}),
             "seasons": [row(s) for s in db.scalars(select(Season).where(Season.work_id == identity))],
             "files": file_summaries(db, select(MediaFile).where(MediaFile.work_id == identity)) if compact else
                 [row(f) for f in db.scalars(select(MediaFile).where(MediaFile.work_id == identity))],
@@ -367,7 +369,11 @@ async def metadata_search(q: str, provider: str = "tmdb", kind: str = "tv"):
 async def metadata_detail(provider: str, identity: str, kind: str = "tv"):
     if provider not in PROVIDERS:
         raise ValueError("该 ID 支持手动保存；详情查询请使用 TMDB 或 Bangumi")
-    return await PROVIDERS[provider]().detail(identity, kind)
+    detail = await PROVIDERS[provider]().detail(identity, kind)
+    def groups():
+        with session() as db:
+            return grouping_matches(db, detail)
+    return {**detail, "group_matches": await asyncio.to_thread(groups)}
 
 
 @router.post("/metadata/import")
@@ -387,9 +393,14 @@ def save_metadata_import(data, detail, provider):
         assert_files_idle(db, [f.id for f in selected_files])
         previous_ids = {f.work_id for f in selected_files if f.work_id}
         if not work_id:
-            existing = db.scalar(select(ExternalIdentity).where(ExternalIdentity.provider == provider,
-                ExternalIdentity.kind == detail["kind"], ExternalIdentity.scope == "work", ExternalIdentity.external_id == str(data["external_id"])))
+            existing = find_identity(db, provider, data["external_id"], detail["kind"])
             work_id = existing.work_id if existing else None
+            if not work_id:
+                matches = grouping_matches(db, detail)
+                if len(matches) == 1 and matches[0]["exact"]:
+                    work_id = matches[0]["work_id"]
+                elif matches:
+                    raise ValueError("发现已录入的关联作品，请确认所属作品和目标季")
         if not work_id and len(previous_ids) == 1:
             previous = db.get(Work, next(iter(previous_ids)))
             all_ids = set(db.scalars(select(MediaFile.id).where(MediaFile.work_id == previous.id)))
@@ -421,10 +432,31 @@ async def discover(mode: str = "trending", q: str = "", day: int = 0, offset: in
     if offset < 0:
         raise ValueError("无效分页")
     result = await provider.discover(mode, day, offset, tag, q)
-    with session() as db:
-        identities = {i.external_id: i.work_id for i in db.scalars(select(ExternalIdentity).where(ExternalIdentity.provider == "bangumi", ExternalIdentity.scope == "work"))}
+    def identify():
+        with session() as db:
+            index = series_index(db)
+        # All Bangumi candidates can share this snapshot, without per-card DB queries.
         for item in result:
-            item["work_id"] = identities.get(item["external_id"])
+            matches = grouping_matches(None, item, index)
+            item["work_id"] = next((m["work_id"] for m in matches if m["exact"]), None)
+            item["group_matches"] = matches
+        return index
+    index = await asyncio.to_thread(identify)
+    if any(w["ids"] for w in index):
+        semaphore = asyncio.Semaphore(3)
+        async def identify_related(item):
+            async with semaphore:
+                related = await provider.related(item["external_id"])
+            item.update(related)
+            item["group_matches"] = grouping_matches(None, item, index)
+        async with metadata_requests():
+            try:
+                async with asyncio.timeout(8):
+                    await gather_metadata(*(identify_related(item) for item in result if not item["group_matches"]))
+            except TimeoutError:
+                for item in result:
+                    if not item["group_matches"]:
+                        item["related_warning"] = "关联查询超时，可在录入时重新确认"
     return result
 
 

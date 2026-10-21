@@ -256,7 +256,7 @@ def schedule():
                 enqueue(db, "subscription", {"subscription_id": subscription.id})
         db.execute(delete(TorrentPreview).where(TorrentPreview.expires_at < now()))
         metadata_works = {e.work_id for e in db.scalars(select(ExternalIdentity).where(
-            ExternalIdentity.scope == "work", ExternalIdentity.provider.in_(["tmdb", "bangumi"])))}
+            ExternalIdentity.scope.in_(["work", "season"]), ExternalIdentity.provider.in_(["tmdb", "bangumi"])))}
         for work_id in metadata_works:
             if overdue(get_setting(db, "metadata_refresh:" + work_id).get("checked_at"),
                     60 if not get_setting(db, "airing:" + work_id) else 1440):

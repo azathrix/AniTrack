@@ -5,7 +5,8 @@ from urllib.parse import parse_qs, urlsplit
 from sqlalchemy import select
 
 from .db import get_setting, session, set_setting
-from .models import ExternalIdentity, Library, Rule, Setting, Work, now
+from .models import Library, Rule, Setting, Work, now
+from .identities import bangumi_seasons, find_identity, grouping_matches
 from .providers import PROVIDERS, save_metadata
 from .resources import resource_provider
 from .schemas import WebsiteInput
@@ -51,9 +52,7 @@ def prepare_collection(data):
             raise ValueError("请先匹配作品")
         work_id = data.work_id
         if not work_id:
-            identity = db.scalar(select(ExternalIdentity).where(ExternalIdentity.provider == data.provider,
-                ExternalIdentity.kind == data.kind, ExternalIdentity.scope == "work",
-                ExternalIdentity.external_id == data.external_id))
+            identity = find_identity(db, data.provider, data.external_id, data.kind)
             existing = db.get(Work, identity.work_id) if identity else None
             if existing:
                 if not existing.confirmed or existing.kind != data.kind:
@@ -62,13 +61,19 @@ def prepare_collection(data):
         linked = source_bindings(db).get(source_key(rule.id, data.source))
         if linked and linked["work_id"] != work_id:
             raise ValueError("此来源已录入其他作品，请从该作品详情修改匹配")
-        return rule.document, work_id
+        if work_id and data.provider == "bangumi" and data.kind == "tv" and data.external_id:
+            season = next((n for n, value in bangumi_seasons(db, work_id).items() if value == data.external_id), None)
+            if season is not None and season != data.season:
+                raise ValueError(f"该 Bangumi 条目对应第 {season} 季，请修正目标季")
+        needs_metadata = not work_id or (data.provider == "bangumi" and data.kind == "tv" and data.external_id
+            and data.external_id not in bangumi_seasons(db, work_id).values())
+        return rule.document, work_id, needs_metadata
 
 
 async def collect_source(data):
-    document, work_id = await asyncio.to_thread(prepare_collection, data)
+    document, work_id, needs_metadata = await asyncio.to_thread(prepare_collection, data)
     requests = [asyncio.create_task(resource_provider(document).chapters(data.source))]
-    if not work_id:
+    if needs_metadata:
         requests.append(asyncio.create_task(PROVIDERS[data.provider]().detail(data.external_id, data.kind)))
     try:
         results = await asyncio.gather(*requests)
@@ -96,10 +101,10 @@ def save_collection(data, prepared_work_id, roads, detail):
         # Duplicate confirmations and different sites for one external identity
         # reuse the existing work without overwriting its manual metadata edits.
         if not work_id:
-            identity = db.scalar(select(ExternalIdentity).where(ExternalIdentity.provider == data.provider,
-                ExternalIdentity.kind == data.kind, ExternalIdentity.scope == "work",
-                ExternalIdentity.external_id == data.external_id))
+            identity = find_identity(db, data.provider, data.external_id, data.kind)
             work_id = identity.work_id if identity else None
+            if not work_id and detail and grouping_matches(db, detail):
+                raise ValueError("发现已录入的关联作品，请选择所属作品和目标季")
         work = db.get(Work, work_id) if work_id else None
         if work_id and (not work or work.kind != data.kind or not work.confirmed):
             raise ValueError("作品已变化，请重新匹配")
@@ -109,7 +114,9 @@ def save_collection(data, prepared_work_id, roads, detail):
         if not work:
             work = save_metadata(db, detail, library_id=library.id, target_season=data.season)
             set_setting(db, "metadata_refresh:" + work.id, {"checked_at": now(), "updated_at": now(), "error": ""})
-        elif not work.library_id:
+        elif detail and data.provider == "bangumi" and data.kind == "tv":
+            save_metadata(db, detail, work.id, target_season=data.season)
+        if not work.library_id:
             work.library_id = library.id
         key = "website_bindings:" + work.id
         saved = get_setting(db, key)

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, post, type Row } from "../api";
 import { Button } from "./ui/button";
@@ -15,6 +15,7 @@ export function SourceImport({ source, intent = "collect", onClose, onCollected 
   const [provider, setProvider] = useState(source.metadata_identity?.provider || "tmdb"), [q, setQ] = useState(source.title || ""), [candidates, setCandidates] = useState<Row[]>(source.metadata_identity ? [source.metadata_identity] : []);
   const [candidate, setCandidate] = useState<Row | null>(source.metadata_identity || null), [downloadWork, setDownloadWork] = useState<Row | null>(null);
   const [candidatePage, setCandidatePage] = useState(1);
+  const [matching, setMatching] = useState(false), [candidateError, setCandidateError] = useState("");
   const [collecting, setCollecting] = useState<"collect" | "download" | null>(null);
   const { run, busy } = useAction(["source-binding", "source-picker", "work", "works", "files", "summary", "downloads", "cinema-recommendations"]);
   const libraries = useQuery({ queryKey: ["libraries"], queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }) });
@@ -25,6 +26,25 @@ export function SourceImport({ source, intent = "collect", onClose, onCollected 
   const bound = useQuery({ queryKey: ["work", boundId], queryFn: ({ signal }) => api<Row>(`/works/${boundId}?compact=true`, { signal }), enabled: !!boundId });
   const selectedWork = (works.data || []).find(w => w.id === workId);
   const selectedLibrary = library || selectedWork?.library_id || "";
+  function selectCandidate(detail: Row) {
+    setCandidate(detail);
+    if (detail.group_matches?.length === 1) {
+      const match = detail.group_matches[0];
+      setWorkId(match.work_id);
+      if (detail.provider === "bangumi" && kind === "tv") setSeason(match.season != null ? String(match.season) : "");
+    }
+  }
+  useEffect(() => {
+    const item = source.metadata_identity;
+    if (!item || boundId || source.work_id) return;
+    const controller = new AbortController();
+    setMatching(true); setCandidateError("");
+    api<Row>(`/metadata/${item.provider}/${item.external_id}?kind=${kind}`, { signal: controller.signal })
+      .then(selectCandidate)
+      .catch(error => { if (!controller.signal.aborted) setCandidateError(error.message); })
+      .finally(() => { if (!controller.signal.aborted) setMatching(false); });
+    return () => controller.abort();
+  }, [source.metadata_identity, boundId, kind]);
   async function collect(download: boolean) {
     setCollecting(download ? "download" : "collect");
     const result = await run(() => post<Row>("/resources/collect", { rule_id: source.rule_id, source: source.source,
@@ -35,7 +55,7 @@ export function SourceImport({ source, intent = "collect", onClose, onCollected 
     if (download) setDownloadWork(result);
     else { onClose(); onCollected?.(result); }
   }
-  const ready = !!(selectedLibrary && (selectedWork?.confirmed || candidate) && (kind === "movie" || season !== ""));
+  const ready = !!(selectedLibrary && (selectedWork?.confirmed || candidate) && (kind === "movie" || season !== "") && !matching && !candidateError);
   const target = downloadWork || bound.data;
   const targetSeason = binding.data?.target_season ?? source.target_season ?? Number(season);
   const saved = target?.website_bindings?.[String(targetSeason)];
@@ -48,16 +68,21 @@ export function SourceImport({ source, intent = "collect", onClose, onCollected 
       <div className="form-grid">
         <Field label="入库类型"><select value={kind} onChange={e => { setKind(e.target.value); setWorkId(""); setLibrary(""); setCandidates([]); setCandidate(null); }}><option value="tv">剧集</option><option value="movie">电影</option></select></Field>
         <Field label="媒体库"><select value={selectedLibrary} onChange={e => setLibrary(e.target.value)}><option value="">请选择</option>{libraries.data?.filter(l => l.kind === kind).map(l => <option key={l.id} value={l.id}>{l.name}</option>)}</select></Field>
-        <Field label="关联作品"><select value={workId} onChange={e => { setWorkId(e.target.value); setCandidate(null); }}><option value="">新作品</option>{works.data?.filter(w => w.kind === kind && w.confirmed).map(w => <option key={w.id} value={w.id}>{w.title}{w.year ? ` (${w.year})` : ""}</option>)}</select></Field>
+        <Field label="关联作品"><select value={workId} onChange={e => { setWorkId(e.target.value); if (provider !== "bangumi" || kind !== "tv") setCandidate(null); }}><option value="">新作品</option>{works.data?.filter(w => w.kind === kind && w.confirmed).map(w => <option key={w.id} value={w.id}>{w.title}{w.year ? ` (${w.year})` : ""}</option>)}</select></Field>
         {kind === "tv" && <Field label="目标季"><input type="number" min="0" max="999" value={season} onChange={e => setSeason(e.target.value)} /></Field>}
       </div>
       {(libraries.error || works.error) && <ErrorState error={libraries.error || works.error} retry={() => { libraries.refetch(); works.refetch(); }} />}
+      {matching && <Loading text="正在确认作品归属…" />}
+      {candidateError && <p className="form-error">{candidateError}</p>}
       {!workId && <section className="source-import-match"><h3>匹配</h3>
         <form className="search-toolbar" onSubmit={async e => { e.preventDefault(); setCandidate(null); setCandidatePage(1);
           const result = await run(() => api<Row[]>(`/metadata/search?provider=${provider}&kind=${kind}&q=${encodeURIComponent(q)}`), "", []);
           if (result) setCandidates(result);
         }}><select aria-label="匹配来源" value={provider} onChange={e => { setProvider(e.target.value); setCandidate(null); setCandidates([]); }}><option value="tmdb">TMDB</option><option value="bangumi">Bangumi</option></select><input aria-label="匹配作品名称" value={q} onChange={e => setQ(e.target.value)} required /><Button disabled={busy}>{busy && !collecting ? "搜索中…" : "搜索"}</Button></form>
-        <div className="source-card-grid">{candidates.slice((candidatePage - 1) * 6, candidatePage * 6).map(item => <button key={item.external_id} className="source-card" aria-pressed={candidate?.external_id === item.external_id} onClick={() => setCandidate(item)}><Poster title={item.title} url={item.poster} /><strong>{item.title}{item.year ? ` (${item.year})` : ""}</strong></button>)}</div>
+        <div className="source-card-grid">{candidates.slice((candidatePage - 1) * 6, candidatePage * 6).map(item => <button key={item.external_id} className="source-card" disabled={busy || matching} aria-pressed={candidate?.external_id === item.external_id} onClick={async () => {
+          const detail = await run(() => api<Row>(`/metadata/${item.provider}/${item.external_id}?kind=${kind}`), "", []);
+          if (detail) { setCandidateError(""); selectCandidate(detail); }
+        }}><Poster title={item.title} url={item.poster} /><strong>{item.title}{item.year ? ` (${item.year})` : ""}</strong></button>)}</div>
         <Pagination page={candidatePage} total={candidates.length} size={6} onChange={setCandidatePage} />
       </section>}
       <div className="dialog-footer source-import-footer"><Button variant="outline" disabled={busy || !ready} onClick={() => collect(false)}>{collecting === "collect" ? "正在录入…" : "录入"}</Button><Button disabled={busy || !ready} onClick={() => collect(true)}>{collecting === "download" ? "正在录入…" : intent === "download" ? "下一步" : "下载"}</Button></div>

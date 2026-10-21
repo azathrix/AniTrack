@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRight,
   Check,
@@ -495,18 +495,25 @@ export { ResourceBrowser } from "./resource-browser";
 export function MatchDialog({
   files,
   work,
+  initialCandidate,
+  seasonOnly,
+  onMatched,
   onClose,
 }: {
   files: Row[];
   work?: Row;
+  initialCandidate?: Row;
+  seasonOnly?: number;
+  onMatched?: (work: Row) => void;
   onClose: () => void;
 }) {
   const [query, setQuery] = useState(
-      work?.title || files[0]?.parsed?.title || "",
+      initialCandidate?.title || work?.title || files[0]?.parsed?.title || "",
     ),
-    [provider, setProvider] = useState(work?.metadata_source?.provider || "bangumi"),
-    [targetSeason, setTargetSeason] = useState(String(work?.metadata_source?.season ?? files[0]?.season ?? 1)),
-    [kind, setKind] = useState(work?.kind || files[0]?.kind || "tv"),
+    [provider, setProvider] = useState(initialCandidate?.provider || (seasonOnly != null ? "bangumi" : work?.metadata_source?.provider) || "bangumi"),
+    [targetSeason, setTargetSeason] = useState(String(seasonOnly ?? work?.metadata_source?.season ?? files[0]?.season ?? 1)),
+    [kind, setKind] = useState(initialCandidate?.kind || work?.kind || files[0]?.kind || "tv"),
+    [groupId, setGroupId] = useState(work?.id || ""),
     [direct, setDirect] = useState(""),
     [candidates, setCandidates] = useState<Row[]>([]),
     [recommending, setRecommending] = useState(false),
@@ -524,7 +531,28 @@ export function MatchDialog({
     ),
     { run, busy } = useAction();
   const [phase, setPhase] = useState<"search" | "detail" | "save" | null>(null);
+  const queryClient = useQueryClient();
+  const groups = useQuery({ queryKey: ["works", "binding"], queryFn: ({ signal }) => api<Row[]>("/works", { signal }), enabled: !work });
+  function selectDetail(data: Row) {
+    setSelected(data);
+    if (!work) {
+      const match = data.group_matches?.length === 1 ? data.group_matches[0] : null;
+      setGroupId(match?.work_id || "");
+      if (match) setTargetSeason(match.season != null ? String(match.season) : "");
+    }
+  }
   useEffect(() => {
+    if (!initialCandidate) return;
+    const controller = new AbortController();
+    setRecommending(true);
+    api<Row>(`/metadata/${initialCandidate.provider}/${initialCandidate.external_id}?kind=${kind}`, { signal: controller.signal })
+      .then(data => { setCandidates([data]); selectDetail(data); })
+      .catch(error => { if (!controller.signal.aborted) setRecommendationError(error.message); })
+      .finally(() => { if (!controller.signal.aborted) setRecommending(false); });
+    return () => controller.abort();
+  }, [initialCandidate, kind]);
+  useEffect(() => {
+    if (initialCandidate) return;
     const initialQuery = work?.title || files[0]?.parsed?.title;
     if (!initialQuery) return;
     const controller = new AbortController();
@@ -565,7 +593,7 @@ export function MatchDialog({
       "", [],
     );
     setPhase(null);
-    if (data) setSelected(data);
+    if (data) selectDetail(data);
   }
   async function save() {
     if (!selected) return;
@@ -577,7 +605,7 @@ export function MatchDialog({
           season: Number(targetSeason),
           external_id: selected.external_id,
           kind,
-          work_id: work?.id,
+          work_id: work?.id || groupId || undefined,
           library_id: work?.library_id,
           files: mapped.map((f) => ({
             id: f.id,
@@ -589,11 +617,14 @@ export function MatchDialog({
       "已匹配",
     );
     setPhase(null);
-    if (result) onClose();
+    if (result) {
+      void queryClient.invalidateQueries({ queryKey: ["discover"] });
+      onClose(); onMatched?.(result);
+    }
   }
   return (
     <Dialog
-      title="匹配"
+      title={seasonOnly != null ? "绑定季度条目" : "匹配"}
       open
       onClose={onClose}
       wide
@@ -601,7 +632,7 @@ export function MatchDialog({
       <form className="search-toolbar" onSubmit={search}>
         <select
           aria-label="元数据来源"
-          disabled={busy}
+          disabled={busy || seasonOnly != null}
           value={provider}
           onChange={(e) => {
             setProvider(e.target.value);
@@ -614,7 +645,7 @@ export function MatchDialog({
         </select>
         <select
           aria-label="媒体类型"
-          disabled={busy}
+          disabled={busy || seasonOnly != null}
           value={kind}
           onChange={(e) => {
             setKind(e.target.value);
@@ -769,7 +800,14 @@ export function MatchDialog({
                 )}
               </div>
               <p className="clamped">{selected.overview}</p>
-              {selected.provider === "bangumi" && kind === "tv" && <Field label="目标季"><input type="number" min="0" value={targetSeason} onChange={e => setTargetSeason(e.target.value)} /></Field>}
+              {selected.related_warning && <p className="muted">{selected.related_warning}</p>}
+              {selected.provider === "bangumi" && kind === "tv" && <>
+                {!work && <Field label="所属作品"><select value={groupId} onChange={e => setGroupId(e.target.value)}>
+                  <option value="">新作品</option>{groups.data?.filter(w => w.kind === "tv" && w.confirmed).map(w => <option key={w.id} value={w.id}>{w.title}</option>)}
+                </select></Field>}
+                {selected.group_matches?.some((m: Row) => !m.exact) && <p className="muted">发现 Bangumi 前传 / 续集关联，请确认所属作品与季号。</p>}
+                <Field label="目标季"><input type="number" min="0" max="999" value={targetSeason} disabled={seasonOnly != null} onChange={e => setTargetSeason(e.target.value)} /></Field>
+              </>}
               {selected.seasons?.length > 0 && (
                 <div className="season-summary">
                   {selected.seasons.map((s: Row) => (
@@ -797,7 +835,7 @@ export function MatchDialog({
         <Button variant="outline" onClick={onClose}>
           取消
         </Button>
-        <Button disabled={!selected || busy} onClick={save}>
+        <Button disabled={!selected || busy || (selected.provider === "bangumi" && kind === "tv" && targetSeason === "")} onClick={save}>
           <Check size={16} />
           {phase === "save" ? "正在保存…" : "确认匹配"}
         </Button>

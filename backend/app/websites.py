@@ -225,6 +225,7 @@ async def refresh_pending_metadata(work_id):
     from .nfo import write_nfo
     from .paths import checked_path
     from .providers import PROVIDERS, force_refresh, metadata_source, save_metadata
+    from .identities import bangumi_seasons
     with session() as db:
         work = db.get(Work, work_id)
         if not work:
@@ -232,20 +233,27 @@ async def refresh_pending_metadata(work_id):
         policy = metadata_source(db, work_id)
         provider = policy.get("provider")
         identity = work_ids(db, work_id).get(provider)
+        seasons = bangumi_seasons(db, work_id) if work.kind == "tv" else {}
+        requests = [("bangumi", value, number) for number, value in seasons.items()]
+        if identity and not (provider == "bangumi" and identity in seasons.values()):
+            requests.insert(0, (provider, identity, policy.get("season", 1)))
         pending = {(e.season, e.number) for e in db.scalars(select(Episode).where(Episode.work_id == work_id))
                    if e.source_info.get("provisional")}
-    if not identity or provider not in PROVIDERS:
+    if not requests or provider not in PROVIDERS:
         return {"updated": 0}
     token = force_refresh.set(True)
     try:
-        metadata = await PROVIDERS[provider]().detail(identity, work.kind)
+        results = []
+        for source, external_id, number in requests:
+            results.append((source, external_id, number, await PROVIDERS[source]().detail(external_id, work.kind)))
     finally:
         force_refresh.reset(token)
     with session() as db:
         # A user may have rematched while the upstream request was in flight.
-        if metadata_source(db, work_id).get("provider") != provider or work_ids(db, work_id).get(provider) != identity:
+        if not db.get(Work, work_id) or metadata_source(db, work_id).get("provider") != provider or work_ids(db, work_id).get(provider) != identity or bangumi_seasons(db, work_id) != seasons:
             return {"updated": 0}
-        save_metadata(db, metadata, work_id, refresh=True, target_season=policy.get("season", 1))
+        for source, external_id, number, metadata in results:
+            save_metadata(db, metadata, work_id, refresh=True, target_season=number)
         from .airing import season_airing
         from .jobs import enqueue
         for subscription in db.scalars(select(Subscription).where(Subscription.work_id == work_id, Subscription.kind == "kazumi")):

@@ -50,6 +50,16 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
         async def search(self, query, kind="tv"):
             return [await self.detail("9990002", kind), await self.detail("9990001", kind)]
     PROVIDERS["tmdb"] = FixtureMetadata
+    class FixtureBangumi:
+        async def detail(self, identity, kind="tv"):
+            return {"provider": "bangumi", "external_id": str(identity), "external_ids": {"bangumi": str(identity)},
+                "kind": kind, "title": "星河日记 第二季", "related": [], "source_episodes": [
+                    {"id": f"{identity}{n}", "number": n, "type": 0, "title": f"第二季第 {n} 集", "air_date": "2020-01-01"}
+                    for n in (1, 2)]}
+
+        async def search(self, query, kind="tv"):
+            return []
+    PROVIDERS["bangumi"] = FixtureBangumi
     os.environ.update(ANITRICK_CONFIG_DIR=str(root / "config"), ANITRICK_ALLOWED_ROOTS=str(media),
                       ANITRICK_RULE_CATALOG_URL="http://127.0.0.1:8099/fixtures/rules/index.json",
                       ANITRICK_STATIC_DIR=str(Path(__file__).resolve().parent.parent / "frontend" / "dist"))
@@ -71,6 +81,22 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
     from fastapi import APIRouter
     fixtures = APIRouter()
     website_counts = {}
+
+    @fixtures.post("/fixtures/season-identities/{scope}")
+    def season_identities_fixture(scope: str):
+        from app.db import session
+        from app.providers import save_metadata
+        suffix = "1" if scope == "desktop" else "2"
+        first, second = "771" + suffix, "772" + suffix
+        with session() as db:
+            work = save_metadata(db, {"provider": "tmdb", "external_id": "773" + suffix,
+                "external_ids": {"tmdb": "773" + suffix}, "kind": "tv", "title": f"季度身份-{scope}",
+                "seasons": [{"number": n, "title": f"第 {n} 季", "external_ids": {"tmdb": f"774{suffix}{n}"}} for n in (1, 2)],
+                "episodes": [{"season": n, "number": 1, "title": f"第 {n} 季开篇"} for n in (1, 2)]})
+            save_metadata(db, {"provider": "bangumi", "external_id": first, "external_ids": {"bangumi": first},
+                "kind": "tv", "title": "第一季", "source_episodes": [],
+                "related": [{"provider": "bangumi", "external_id": second, "relation": "续集"}]}, work.id, target_season=1)
+            return {"work_id": work.id, "title": work.title, "first": first, "second": second, "suffix": suffix}
 
     @fixtures.post("/fixtures/download-pause/{scope}")
     def pause_download_fixture(scope: str):

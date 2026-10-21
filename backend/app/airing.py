@@ -27,7 +27,7 @@ def store_airing(db, work_id, data, season=1):
             all_aired = bool(episodes and all(aired(e.get("air_date")) for e in episodes))
             ended = all_aired and (data.get("airing_status") == "Ended" or number < max(seasons))
             states[str(number)] = {"ended": ended, "final_episode": max((e["number"] for e in episodes), default=0)}
-    set_setting(db, "airing:" + work_id, {**states, "_checked": True})
+    set_setting(db, "airing:" + work_id, {**get_setting(db, "airing:" + work_id), **states, "_checked": True})
 
 
 def season_airing(db, work_id, season):

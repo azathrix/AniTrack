@@ -301,6 +301,7 @@ export function WorkDetail({
   const [tab, setTab] = useState("episodes"),
     [season, setSeason] = useState<number | null>(null),
     [match, setMatch] = useState(false),
+    [seasonMatch, setSeasonMatch] = useState<number | null>(null),
     [upscale, setUpscale] = useState(false),
     [organize, setOrganize] = useState(false),
     [filePage, setFilePage] = useState(1),
@@ -319,10 +320,11 @@ export function WorkDetail({
       </Dialog>
     );
   const seasons = [
-      ...new Set<number>(work.episodes.map((e: Row) => e.season)),
+      ...new Set<number>([...work.episodes.map((e: Row) => e.season), ...work.seasons.map((s: Row) => s.number)]),
     ].sort((a, b) => a - b),
     currentSeason = season ?? seasons.find((s) => s > 0) ?? 1;
   const seasonEpisodes = work.episodes.filter((e: Row) => e.season === currentSeason);
+  const currentSeasonInfo = work.seasons.find((s: Row) => s.number === currentSeason);
   const currentEpisodePage = Math.min(episodePage, Math.max(1, Math.ceil(seasonEpisodes.length / 40)));
   const following = work.subscriptions?.find((s: Row) => s.kind === "kazumi" && s.season === currentSeason && s.enabled);
   async function toggleFollow() {
@@ -350,9 +352,9 @@ export function WorkDetail({
               {work.overview || "暂无简介"}
             </p>
             <div className="id-pills">
-              {Object.entries(work.external_ids).map(([key, value]) => (
+              {Object.entries(work.external_ids).filter(([key, value]) => !(key === "bangumi" && work.kind === "tv" && work.seasons.some((s: Row) => s.external_ids.bangumi === value))).map(([key, value]) => (
                 <Badge key={key}>
-                  {key.toUpperCase()} {String(value)}
+                  {key.toUpperCase()}{work.kind === "tv" ? key === "bangumi" ? "（旧条目，待确认季度）" : " 作品" : ""} {String(value)}
                 </Badge>
               ))}
             </div>
@@ -421,6 +423,12 @@ export function WorkDetail({
                 <span>未播出</span>
               </div>
             </div>
+            {work.kind === "tv" && <div className="section-title season-identities">
+              <div className="id-pills">
+                {Object.entries(currentSeasonInfo?.external_ids || {}).map(([provider, value]) => <Badge key={provider}>{provider.toUpperCase()} 季度 {String(value)}</Badge>)}
+              </div>
+              <Button variant="outline" size="sm" onClick={() => setSeasonMatch(currentSeason)}>绑定季度条目</Button>
+            </div>}
             {work.episodes.length ? (
               <div className="episode-grid">
                 {seasonEpisodes.slice((currentEpisodePage - 1) * 40, currentEpisodePage * 40).map((e: Row) => (
@@ -491,6 +499,9 @@ export function WorkDetail({
               {work.metadata_refresh?.updated_at && <small> · {new Date(work.metadata_refresh.updated_at).toLocaleString()}</small>}</span>
               <Button variant="outline" disabled={busy || !work.metadata_source?.provider} onClick={() => run(() => post(`/works/${id}/refresh`), "已开始更新")}>更新</Button></div>
             {work.metadata_refresh?.error && <p className="form-error">{work.metadata_refresh.error}</p>}
+            {work.kind === "tv" && <div className="table-wrap"><table><thead><tr><th>季度</th><th>TMDB 季度 ID</th><th>Bangumi 条目 ID</th><th /></tr></thead><tbody>
+              {work.seasons.map((s: Row) => <tr key={s.id}><td>{s.number === 0 ? "特别篇" : `第 ${s.number} 季`}</td><td>{s.external_ids.tmdb || "—"}</td><td>{s.external_ids.bangumi || "—"}</td><td><Button size="sm" variant="outline" onClick={() => setSeasonMatch(s.number)}>绑定</Button></td></tr>)}
+            </tbody></table></div>}
             {work.related?.length > 0 && (
               <section>
                 <h3>关联作品</h3>
@@ -571,6 +582,10 @@ export function WorkDetail({
                 </div>
               </details>
             )}
+            {Object.entries(work.season_sources || {}).map(([number, source]) => { const item = source as Row; return <details key={number}>
+              <summary>第 {number} 季 · Bangumi {item.external_id} 来源分集（{item.episodes.length}）</summary>
+              <div className="table-wrap"><table><thead><tr><th>来源 ID</th><th>原编号</th><th>标题</th></tr></thead><tbody>{item.episodes.map((e: Row) => <tr key={e.id}><td>{e.id}</td><td>{e.number}</td><td>{e.title}</td></tr>)}</tbody></table></div>
+            </details>; })}
             {work.mappings.length ? (
               <div className="table-wrap">
                 <table>
@@ -609,6 +624,7 @@ export function WorkDetail({
           onClose={() => setMatch(false)}
         />
       )}{" "}
+      {seasonMatch != null && <MatchDialog files={[]} work={work} seasonOnly={seasonMatch} onClose={() => setSeasonMatch(null)} />}
       {resources && (
         <ResourceBrowser work={{ ...work, metadata_source: { ...work.metadata_source, season: currentSeason } }}
           initialSource={work.website_bindings?.[String(currentSeason)]} onClose={() => setResources(false)} onSubmitted={onClose} />
@@ -626,7 +642,7 @@ export function WorkDetail({
             />
           </Field>
           <div className="form-grid">
-            {["tmdb", "bangumi", "tvdb", "imdb"].map((provider) => (
+            {(work.kind === "tv" ? ["tmdb", "tvdb", "imdb"] : ["tmdb", "bangumi", "tvdb", "imdb"]).map((provider) => (
               <Field key={provider} label={`${provider.toUpperCase()} ID`}>
                 <input
                   value={draft.external_ids?.[provider] || ""}
@@ -698,6 +714,7 @@ export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
   function setFilter(key: string, value: string) { const next = new URLSearchParams(params); next.set(key, value); setParams(next, { replace: true }); }
   const [q, setQ] = useState(search),
     [selected, setSelected] = useState<Row | null>(null),
+    [importCandidate, setImportCandidate] = useState<Row | null>(null),
     { run, busy } = useAction();
   useEffect(() => setQ(search), [search, mode]);
   const query = useInfiniteQuery({
@@ -730,6 +747,11 @@ export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
   }, [mode, query.data, query.hasNextPage, query.isFetching, query.isFetchNextPageError, query.fetchNextPage, selected]);
   async function collect() {
     if (!selected) return;
+    if (selected.kind !== "movie") {
+      setImportCandidate(selected);
+      setSelected(null);
+      return;
+    }
     const work = await run(
       () =>
         post("/metadata/import", {
@@ -832,7 +854,7 @@ export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
       ) : (
         <div className="poster-grid discovery-grid">
           {discoveries.map((item: Row) => (
-            <DiscoveryCard key={item.external_id} item={item} onPlay={() => play(item)} onOpen={() => item.work_id ? onOpen(item.work_id) : setSelected(item)} />
+            <DiscoveryCard key={item.external_id} item={item} onPlay={() => play(item)} onOpen={() => item.work_id ? onOpen(item.work_id) : item.group_matches?.length ? setImportCandidate(item) : setSelected(item)} />
           ))}
         </div>
       )}
@@ -879,6 +901,7 @@ export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
           </>
         )}
       </Dialog>
+      {importCandidate && <MatchDialog files={[]} initialCandidate={importCandidate} onClose={() => setImportCandidate(null)} onMatched={work => { query.refetch(); onOpen(work.id); }} />}
     </>
   );
 }
