@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
     def season_identities_fixture(scope: str):
         from app.db import session
         from app.providers import save_metadata
-        suffix = "1" if scope == "desktop" else "2"
+        suffix = ("1" if scope.startswith("desktop") else "2") + ("1" if scope.endswith("-parts") else "2" if scope.endswith("-cross") else "")
         first, second = "771" + suffix, "772" + suffix
         with session() as db:
             work = save_metadata(db, {"provider": "tmdb", "external_id": "773" + suffix,

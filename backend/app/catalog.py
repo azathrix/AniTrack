@@ -18,8 +18,12 @@ def episode_downloading():
         DownloadTask.state.not_in(["failed", "cancelled", "archived"])).exists()
 
 
+def active_episode():
+    return func.coalesce(Episode.source_info["metadata_retired"].as_boolean(), False).is_(False)
+
+
 def missing_episode():
-    return and_(~episode_presence(), ~episode_downloading(), Episode.air_date.is_not(None), Episode.air_date != "",
+    return and_(active_episode(), ~episode_presence(), ~episode_downloading(), Episode.air_date.is_not(None), Episode.air_date != "",
         Episode.air_date <= date.today().isoformat())
 
 
@@ -33,7 +37,7 @@ def work_views(db, works):
     episodes = {identity: (total, collected, missing) for identity, total, collected, missing in db.execute(
         select(Episode.work_id, func.count(), func.sum(case((episode_presence(), 1), else_=0)),
             func.sum(case((missing_episode(), 1), else_=0)))
-        .where(Episode.work_id.in_(ids)).group_by(Episode.work_id))}
+        .where(Episode.work_id.in_(ids), active_episode()).group_by(Episode.work_id))}
     files = dict(db.execute(select(MediaFile.work_id, func.count()).where(
         MediaFile.work_id.in_(ids), MediaFile.state != "missing").group_by(MediaFile.work_id)).all())
     subscribed = set(db.scalars(select(Subscription.work_id).where(

@@ -514,6 +514,9 @@ export function MatchDialog({
     [targetSeason, setTargetSeason] = useState(String(seasonOnly ?? work?.metadata_source?.season ?? files[0]?.season ?? 1)),
     [kind, setKind] = useState(initialCandidate?.kind || work?.kind || files[0]?.kind || "tv"),
     [groupId, setGroupId] = useState(work?.id || ""),
+    [newConfirmed, setNewConfirmed] = useState(false),
+    [replaceSubject, setReplaceSubject] = useState(""),
+    [episodeOffset, setEpisodeOffset] = useState(""),
     [direct, setDirect] = useState(""),
     [candidates, setCandidates] = useState<Row[]>([]),
     [recommending, setRecommending] = useState(false),
@@ -533,11 +536,18 @@ export function MatchDialog({
   const [phase, setPhase] = useState<"search" | "detail" | "save" | null>(null);
   const queryClient = useQueryClient();
   const groups = useQuery({ queryKey: ["works", "binding"], queryFn: ({ signal }) => api<Row[]>("/works", { signal }), enabled: !work });
+  const groupDetail = useQuery({ queryKey: ["work", groupId, "binding"],
+    queryFn: ({ signal }) => api<Row>(`/works/${groupId}?compact=true`, { signal }), enabled: !work && !!groupId });
+  const targetWork = work || groupDetail.data;
+  const sourceSeason = targetWork?.season_sources?.[targetSeason];
+  const legacyId = targetWork?.seasons?.find((s: Row) => s.number === Number(targetSeason))?.external_ids?.bangumi;
+  const parts: Row[] = sourceSeason?.parts || (sourceSeason?.external_id ? [sourceSeason] : legacyId ? [{ external_id: legacyId }] : []);
   function selectDetail(data: Row) {
-    setSelected(data);
+    setSelected(data); setReplaceSubject(""); setEpisodeOffset("");
+    setNewConfirmed(!data.group_matches?.length);
     if (!work) {
       const match = data.group_matches?.length === 1 ? data.group_matches[0] : null;
-      setGroupId(match?.work_id || "");
+      setGroupId(match && !match.candidate ? match.work_id : "");
       if (match) setTargetSeason(match.season != null ? String(match.season) : "");
     }
   }
@@ -606,6 +616,10 @@ export function MatchDialog({
           external_id: selected.external_id,
           kind,
           work_id: work?.id || groupId || undefined,
+          allow_new: newConfirmed,
+          binding_mode: replaceSubject ? "replace" : "add",
+          replace_subject: replaceSubject || undefined,
+          episode_offset: episodeOffset === "" ? undefined : Number(episodeOffset),
           library_id: work?.library_id,
           files: mapped.map((f) => ({
             id: f.id,
@@ -801,12 +815,25 @@ export function MatchDialog({
               </div>
               <p className="clamped">{selected.overview}</p>
               {selected.related_warning && <p className="muted">{selected.related_warning}</p>}
-              {selected.provider === "bangumi" && kind === "tv" && <>
-                {!work && <Field label="所属作品"><select value={groupId} onChange={e => setGroupId(e.target.value)}>
-                  <option value="">新作品</option>{groups.data?.filter(w => w.kind === "tv" && w.confirmed).map(w => <option key={w.id} value={w.id}>{w.title}</option>)}
+              {kind === "tv" && <>
+                {!work && <Field label="所属作品"><select value={groupId || (newConfirmed ? "new" : "")} onChange={e => {
+                  setGroupId(e.target.value === "new" ? "" : e.target.value); setNewConfirmed(e.target.value === "new");
+                  setReplaceSubject(""); setEpisodeOffset("");
+                  const match = selected.group_matches?.find((m: Row) => m.work_id === e.target.value);
+                  if (match?.season != null) setTargetSeason(String(match.season));
+                }}>
+                  <option value="" disabled>请选择</option><option value="new">新作品</option>{groups.data?.filter(w => w.kind === "tv" && w.confirmed).map(w => <option key={w.id} value={w.id}>{w.title}</option>)}
                 </select></Field>}
-                {selected.group_matches?.some((m: Row) => !m.exact) && <p className="muted">发现 Bangumi 前传 / 续集关联，请确认所属作品与季号。</p>}
-                <Field label="目标季"><input type="number" min="0" max="999" value={targetSeason} disabled={seasonOnly != null} onChange={e => setTargetSeason(e.target.value)} /></Field>
+                {selected.group_matches?.some((m: Row) => !m.exact && !m.candidate) && <p className="muted">发现 Bangumi 前传 / 续集关联，请确认所属作品与季号。</p>}
+                {selected.group_matches?.filter((m: Row) => m.candidate).map((m: Row) => <p className="muted" key={m.work_id}>可能对应《{m.title}》：{m.reason}，请确认所属作品。</p>)}
+              </>}
+              {selected.provider === "bangumi" && kind === "tv" && <>
+                <Field label="目标季"><input type="number" min="0" max="999" value={targetSeason} disabled={seasonOnly != null} onChange={e => { setTargetSeason(e.target.value); setReplaceSubject(""); setEpisodeOffset(""); }} /></Field>
+                {parts.length > 0 && !parts.some(p => p.external_id === selected.external_id) && <Field label="绑定方式"><select value={replaceSubject} onChange={e => setReplaceSubject(e.target.value)}>
+                  <option value="">追加条目</option>{parts.map(p => <option key={p.external_id} value={p.external_id}>替换 Bangumi {p.external_id}</option>)}
+                </select></Field>}
+                <Field label="集数偏移"><input type="number" min="-9999" max="9999" placeholder={String(parts.find(p => p.external_id === (replaceSubject || selected.external_id))?.episode_offset ?? 0)} value={episodeOffset} onChange={e => setEpisodeOffset(e.target.value)} /></Field>
+                <p className="muted">本地集号 = 来源集号 + 偏移。例如下半部从第 1 集开始，填 12 对应本地第 13 集。</p>
               </>}
               {selected.seasons?.length > 0 && (
                 <div className="season-summary">
@@ -835,7 +862,7 @@ export function MatchDialog({
         <Button variant="outline" onClick={onClose}>
           取消
         </Button>
-        <Button disabled={!selected || busy || (selected.provider === "bangumi" && kind === "tv" && targetSeason === "")} onClick={save}>
+        <Button disabled={!selected || busy || (kind === "tv" && !work && !groupId && !newConfirmed) || (selected.provider === "bangumi" && kind === "tv" && targetSeason === "")} onClick={save}>
           <Check size={16} />
           {phase === "save" ? "正在保存…" : "确认匹配"}
         </Button>

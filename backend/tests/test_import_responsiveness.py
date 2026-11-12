@@ -94,7 +94,7 @@ async def test_import_writes_do_not_block_http_when_downloader_holds_sqlite(clie
                 task = asyncio.create_task(http.post("/api/v1/resources/collect", json=data.model_dump()))
             elif operation == "preview":
                 task = asyncio.create_task(http.post("/api/v1/completion/preview", json={
-                    key: value for key, value in data.model_dump().items() if key not in {"provider", "external_id", "kind"}}))
+                    key: value for key, value in data.model_dump().items() if key not in {"provider", "external_id", "kind", "allow_new", "episode_offset", "source_episode_offset"}}))
             else:
                 task = asyncio.create_task(http.post("/api/v1/metadata/import", json={"provider": "tmdb", "external_id": "501", "kind": "tv"}))
             start = time.monotonic()

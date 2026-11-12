@@ -29,6 +29,7 @@ def advance_schedule(item, at=None):
 
 
 def validate_target(db, data):
+    from .source_library import assert_source_owner
     work, library, rule = db.get(Work, data.work_id), db.get(Library, data.library_id), db.get(Rule, data.rule_id)
     if not work or not work.confirmed:
         raise ValueError("请先确认作品身份")
@@ -38,6 +39,7 @@ def validate_target(db, data):
         raise ValueError("来源不存在或已停用，请重新选择")
     if not data.source or len(data.source) > 4096:
         raise ValueError("请选择有效的作品页面")
+    assert_source_owner(db, data.rule_id, data.source, data.work_id)
     return work, library, rule
 
 
@@ -142,6 +144,9 @@ def enqueue_website_episode(db, data, item, origin="resource"):
             source_info={"provisional": True, **evidence})
         db.add(episode)
     else:
+        if episode.source_info.get("metadata_retired"):
+            episode.source_info = {"provisional": True}
+            episode.air_date = None
         episode.source_info = {**episode.source_info, **evidence}
     source_number = str(item["source_episode"]) if item["source_episode"] is not None else "title:" + item["title"]
     if source_number in data.mappings:
@@ -225,7 +230,7 @@ async def refresh_pending_metadata(work_id):
     from .nfo import write_nfo
     from .paths import checked_path
     from .providers import PROVIDERS, force_refresh, metadata_source, save_metadata
-    from .identities import bangumi_seasons
+    from .identities import bangumi_bindings
     with session() as db:
         work = db.get(Work, work_id)
         if not work:
@@ -233,9 +238,9 @@ async def refresh_pending_metadata(work_id):
         policy = metadata_source(db, work_id)
         provider = policy.get("provider")
         identity = work_ids(db, work_id).get(provider)
-        seasons = bangumi_seasons(db, work_id) if work.kind == "tv" else {}
-        requests = [("bangumi", value, number) for number, value in seasons.items()]
-        if identity and not (provider == "bangumi" and identity in seasons.values()):
+        bindings = bangumi_bindings(db, work_id) if work.kind == "tv" else {}
+        requests = [("bangumi", value, part["season"]) for value, part in bindings.items()]
+        if identity and not (provider == "bangumi" and identity in bindings):
             requests.insert(0, (provider, identity, policy.get("season", 1)))
         pending = {(e.season, e.number) for e in db.scalars(select(Episode).where(Episode.work_id == work_id))
                    if e.source_info.get("provisional")}
@@ -245,23 +250,56 @@ async def refresh_pending_metadata(work_id):
     try:
         results = []
         for source, external_id, number in requests:
-            results.append((source, external_id, number, await PROVIDERS[source]().detail(external_id, work.kind)))
+            try:
+                metadata = await PROVIDERS[source]().detail(external_id, work.kind)
+                results.append((source, external_id, number, metadata, ""))
+            except Exception as exc:
+                results.append((source, external_id, number, None, str(exc)))
     finally:
         force_refresh.reset(token)
     with session() as db:
-        # A user may have rematched while the upstream request was in flight.
-        if not db.get(Work, work_id) or metadata_source(db, work_id).get("provider") != provider or work_ids(db, work_id).get(provider) != identity or bangumi_seasons(db, work_id) != seasons:
+        if not db.get(Work, work_id):
             return {"updated": 0}
-        for source, external_id, number, metadata in results:
-            save_metadata(db, metadata, work_id, refresh=True, target_season=number)
+        key = "metadata_refresh:" + work_id
+        status = get_setting(db, key)
+        statuses = dict(status.get("sources", {}))
+        successes, errors, applied = 0, [], 0
+        for source, external_id, number, metadata, error in results:
+            # Check each binding independently, including its episode mapping. An edit to
+            # another season must not discard a successful response for this one.
+            if source == "bangumi" and external_id in bindings:
+                if bangumi_bindings(db, work_id).get(external_id) != bindings[external_id]:
+                    continue
+            elif metadata_source(db, work_id).get("provider") != provider or work_ids(db, work_id).get(provider) != identity:
+                continue
+            applied += 1
+            source_key = f"{source}:{external_id}"
+            if metadata is not None:
+                try:
+                    with db.begin_nested():
+                        save_metadata(db, metadata, work_id, refresh=True, target_season=number,
+                            binding_mode="add", episode_offset=bindings.get(external_id, {}).get("episode_offset"))
+                    successes += 1
+                    error = metadata.get("related_warning", "")
+                except Exception as exc:
+                    error = str(exc)
+            previous = statuses.get(source_key, {})
+            statuses[source_key] = {**previous, "provider": source, "external_id": external_id,
+                "season": number, "checked_at": now(), "error": error}
+            if metadata is not None and not error:
+                statuses[source_key]["updated_at"] = now()
+            if error:
+                errors.append(f"第 {number} 季 {source} {external_id}：{error}")
+        if not applied:
+            return {"updated": 0}
         from .airing import season_airing
         from .jobs import enqueue
         for subscription in db.scalars(select(Subscription).where(Subscription.work_id == work_id, Subscription.kind == "kazumi")):
             if season_airing(db, work_id, subscription.season).get("ended"):
                 if subscription.enabled:
                     enqueue(db, "subscription", {"subscription_id": subscription.id})
-        set_setting(db, "metadata_refresh:" + work_id, {**get_setting(db, "metadata_refresh:" + work_id),
-            "updated_at": now(), "error": ""})
+        set_setting(db, key, {**status, "sources": statuses,
+            **({"updated_at": now()} if successes else {}), "error": "；".join(errors)})
         updated = {(e.season, e.number): e for e in db.scalars(select(Episode).where(Episode.work_id == work_id))
                    if (e.season, e.number) in pending and not e.source_info.get("provisional")}
         for media in db.scalars(select(MediaFile).where(MediaFile.work_id == work_id, MediaFile.state == "organized")):
@@ -271,4 +309,6 @@ async def refresh_pending_metadata(work_id):
             target = checked_path(media.path, True).with_suffix(".nfo")
             write_nfo(target, "episodedetails", {"title": episode.title, "season": episode.season,
                 "episode": episode.number, "aired": episode.air_date, "plot": episode.overview}, episode.external_ids)
+    if not successes and errors:
+        raise ValueError("；".join(errors))
     return {"updated": len(updated)}

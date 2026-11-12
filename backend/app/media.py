@@ -82,10 +82,10 @@ def bind_identity(db, work: Work, provider: str, external_id: str):
 
 
 def episode_status(db, work_id: str) -> list[dict]:
-    from .catalog import episode_downloading, episode_presence
+    from .catalog import active_episode, episode_downloading, episode_presence
     result = []
     query = select(Episode, episode_presence(), episode_downloading()).where(
-        Episode.work_id == work_id).order_by(Episode.season, Episode.number)
+        Episode.work_id == work_id, active_episode()).order_by(Episode.season, Episode.number)
     for episode, present, active in db.execute(query):
         state = "collected" if present else "downloading" if active else "unknown" if not episode.air_date else "unaired" if episode.air_date > date.today().isoformat() else "missing"
         result.append({"id": episode.id, "season": episode.season, "number": episode.number, "title": episode.title,
@@ -202,6 +202,11 @@ async def scan_library(library_id: str, report):
                         break
             if not work:
                 for provider, external in season_ids.items():
+                    scoped = db.scalar(select(ExternalIdentity).where(ExternalIdentity.provider == provider,
+                        ExternalIdentity.external_id == external, ExternalIdentity.kind == kind, ExternalIdentity.scope == "season"))
+                    if scoped:
+                        work = db.get(Work, scoped.work_id)
+                        break
                     known = db.scalar(select(Season).where(Season.external_ids[provider].as_string() == external))
                     if known:
                         work = db.get(Work, known.work_id)

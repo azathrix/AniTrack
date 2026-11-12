@@ -28,7 +28,7 @@ import { Dialog } from "./ui/dialog";
 export const NoticeContext = createContext<
   (text: string, error?: boolean) => void
 >(() => {});
-export function useAction(keys: string[] = ["works", "work", "files", "organization", "downloads", "download-detail", "remote-tasks", "subscriptions", "source-picker", "summary"]) {
+export function useAction(keys: string[] = ["works", "work", "files", "organization", "downloads", "download-detail", "remote-tasks", "subscriptions", "source-picker", "source-binding", "cinema-recommendations", "summary"]) {
   const notify = useContext(NoticeContext),
     client = useQueryClient();
   const [busy, setBusy] = useState(false);

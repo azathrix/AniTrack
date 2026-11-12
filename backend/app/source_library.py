@@ -1,12 +1,13 @@
 """Explicit links between a website title and a library work; never title matching."""
 import asyncio
+import hashlib
 from urllib.parse import parse_qs, urlsplit
 
 from sqlalchemy import select
 
 from .db import get_setting, session, set_setting
-from .models import Library, Rule, Setting, Work, now
-from .identities import bangumi_seasons, find_identity, grouping_matches
+from .models import Library, Rule, Setting, Subscription, Work, now
+from .identities import bangumi_bindings, find_identity, grouping_matches
 from .providers import PROVIDERS, save_metadata
 from .resources import resource_provider
 from .schemas import WebsiteInput
@@ -20,20 +21,90 @@ def source_key(rule_id, source):
     return rule_id, (parts.netloc, parts.path.rstrip("/"), identity) if identity else source
 
 
+def source_binding_key(binding):
+    return repr((binding.get("season", 1), source_key(binding.get("rule_id"), binding.get("source", ""))))
+
+
+def merge_website_sources(saved, legacy):
+    # Legacy settings remain the default selection and may have manual edits.
+    result = {source_binding_key(item): item for item in saved.values() if item.get("source")}
+    result.update({source_binding_key(item): item for item in legacy.values() if item.get("source")})
+    return list(result.values())
+
+
+def website_sources(db, work_id):
+    return merge_website_sources(get_setting(db, "website_sources:" + work_id),
+        get_setting(db, "website_bindings:" + work_id))
+
+
+def save_website_source(db, data):
+    assert_source_owner(db, data.rule_id, data.source, data.work_id)
+    binding = data.model_dump()
+    work_id = data.work_id
+    sources = website_sources(db, work_id)
+    saved = {hashlib.sha256(source_binding_key(item).encode()).hexdigest(): item for item in sources}
+    saved[hashlib.sha256(source_binding_key(binding).encode()).hexdigest()] = binding
+    set_setting(db, "website_sources:" + work_id, saved)
+    key = "website_bindings:" + work_id
+    set_setting(db, key, {**get_setting(db, key), str(data.season): binding})
+
+
 def source_bindings(db):
     works = {w.id: w for w in db.scalars(select(Work))}
+    settings = {s.key: s.value for s in db.scalars(select(Setting).where(
+        Setting.key.startswith("website_bindings:") | Setting.key.startswith("website_sources:")))}
     result = {}
-    for setting in db.scalars(select(Setting).where(Setting.key.startswith("website_bindings:"))):
-        work = works.get(setting.key.removeprefix("website_bindings:"))
-        if not work:
-            continue
-        for binding in setting.value.values():
+    for work in works.values():
+        for binding in merge_website_sources(settings.get("website_sources:" + work.id, {}),
+                settings.get("website_bindings:" + work.id, {})):
             if binding.get("rule_id") and binding.get("source"):
-                result[source_key(binding["rule_id"], binding["source"])] = {
+                result.setdefault(source_key(binding["rule_id"], binding["source"]), []).append({
                     "work_id": work.id, "library_id": binding.get("library_id") or work.library_id,
-                    "target_season": binding.get("season", 1), "work_kind": work.kind,
-                }
-    return result
+                    "target_season": binding.get("season", 1), "work_kind": work.kind, "work_title": work.title, "binding": binding,
+                })
+    return {key: binding_result(matches) for key, matches in result.items()}
+
+
+def binding_result(matches):
+    if not matches:
+        return None
+    # Keep the shared work identity, but never choose a season or owner by row order.
+    result = {key: matches[0][key] if len({m[key] for m in matches}) == 1 else None
+        for key in ("work_id", "library_id", "target_season", "work_kind", "work_title")}
+    return {**result, "binding": matches[0]["binding"] if len(matches) == 1 else None,
+        "bindings": matches, "ambiguous": len(matches) > 1}
+
+
+def source_binding(db, rule_id, source, work_id=None, season=None):
+    result = source_bindings(db).get(source_key(rule_id, source))
+    return binding_result([item for item in result["bindings"]
+        if (not work_id or item["work_id"] == work_id) and (season is None or item["target_season"] == season)]) if result else None
+
+
+def assert_source_owner(db, rule_id, source, work_id):
+    linked = source_bindings(db).get(source_key(rule_id, source))
+    other = next((item for item in linked["bindings"] if item["work_id"] != work_id), None) if linked else None
+    if other:
+        raise ValueError(f"此来源已关联《{other['work_title']}》，请先在该作品的来源管理中移除")
+
+
+def remove_website_source(db, work_id, data):
+    key = source_key(data.rule_id, data.source)
+    def matches(item):
+        return item.get("season", 1) == data.season and source_key(item.get("rule_id"), item.get("source", "")) == key
+    saved = [item for item in website_sources(db, work_id) if not matches(item)]
+    set_setting(db, "website_sources:" + work_id, {
+        hashlib.sha256(source_binding_key(item).encode()).hexdigest(): item for item in saved})
+    legacy = {number: item for number, item in get_setting(db, "website_bindings:" + work_id).items() if not matches(item)}
+    for item in saved:
+        legacy.setdefault(str(item.get("season", 1)), item)
+    set_setting(db, "website_bindings:" + work_id, legacy)
+    for subscription in db.scalars(select(Subscription).where(Subscription.work_id == work_id,
+            Subscription.kind == "kazumi", Subscription.season == data.season)):
+        if source_key(subscription.binding.get("rule_id"), subscription.binding.get("source", "")) == key:
+            subscription.enabled, subscription.next_check, subscription.last_result = False, None, "来源已移除"
+            status_key = "subscription_completed:" + subscription.id
+            set_setting(db, status_key, {**get_setting(db, status_key), "cancelled": True})
 
 
 def prepare_collection(data):
@@ -58,15 +129,17 @@ def prepare_collection(data):
                 if not existing.confirmed or existing.kind != data.kind:
                     raise ValueError("作品已变化，请重新匹配")
                 work_id = existing.id
-        linked = source_bindings(db).get(source_key(rule.id, data.source))
-        if linked and linked["work_id"] != work_id:
-            raise ValueError("此来源已录入其他作品，请从该作品详情修改匹配")
+        assert_source_owner(db, rule.id, data.source, work_id)
         if work_id and data.provider == "bangumi" and data.kind == "tv" and data.external_id:
-            season = next((n for n, value in bangumi_seasons(db, work_id).items() if value == data.external_id), None)
+            season = bangumi_bindings(db, work_id).get(data.external_id, {}).get("season")
             if season is not None and season != data.season:
                 raise ValueError(f"该 Bangumi 条目对应第 {season} 季，请修正目标季")
         needs_metadata = not work_id or (data.provider == "bangumi" and data.kind == "tv" and data.external_id
-            and data.external_id not in bangumi_seasons(db, work_id).values())
+            and (data.external_id not in bangumi_bindings(db, work_id) or (data.episode_offset is not None
+                and data.episode_offset != bangumi_bindings(db, work_id).get(data.external_id, {}).get("episode_offset"))))
+        if work_id and data.provider == "tmdb" and data.external_id:
+            known = find_identity(db, data.provider, data.external_id, data.kind)
+            needs_metadata = not known or known.work_id != work_id
         return rule.document, work_id, needs_metadata
 
 
@@ -103,29 +176,28 @@ def save_collection(data, prepared_work_id, roads, detail):
         if not work_id:
             identity = find_identity(db, data.provider, data.external_id, data.kind)
             work_id = identity.work_id if identity else None
-            if not work_id and detail and grouping_matches(db, detail):
+            matches = grouping_matches(db, detail) if not work_id and detail else []
+            if matches and not (data.allow_new and all(m.get("candidate") for m in matches)):
                 raise ValueError("发现已录入的关联作品，请选择所属作品和目标季")
         work = db.get(Work, work_id) if work_id else None
         if work_id and (not work or work.kind != data.kind or not work.confirmed):
             raise ValueError("作品已变化，请重新匹配")
-        linked = source_bindings(db).get(source_key(rule.id, data.source))
-        if linked and linked["work_id"] != work_id:
-            raise ValueError("此来源已录入其他作品，请从该作品详情修改匹配")
+        assert_source_owner(db, rule.id, data.source, work_id)
         if not work:
-            work = save_metadata(db, detail, library_id=library.id, target_season=data.season)
+            work = save_metadata(db, detail, library_id=library.id, target_season=data.season, binding_mode="add", episode_offset=data.episode_offset)
             set_setting(db, "metadata_refresh:" + work.id, {"checked_at": now(), "updated_at": now(), "error": ""})
-        elif detail and data.provider == "bangumi" and data.kind == "tv":
-            save_metadata(db, detail, work.id, target_season=data.season)
+        elif detail:
+            save_metadata(db, detail, work.id, target_season=data.season, binding_mode="add", episode_offset=data.episode_offset)
         if not work.library_id:
             work.library_id = library.id
-        key = "website_bindings:" + work.id
-        saved = get_setting(db, key)
         season = data.season if work.kind == "tv" else 1
-        previous = saved.get(str(season), {})
-        if source_key(previous.get("rule_id"), previous.get("source", "")) != source_key(rule.id, data.source):
-            previous = {}
+        previous = next((item for item in website_sources(db, work.id) if item.get("season", 1) == season
+            and source_key(item.get("rule_id"), item.get("source", "")) == source_key(rule.id, data.source)), {})
+        metadata_offset = bangumi_bindings(db, work.id).get(data.external_id, {}).get("episode_offset", 0)
+        offset = data.source_episode_offset if data.source_episode_offset is not None else previous.get(
+            "episode_offset", metadata_offset if data.provider == "bangumi" else 0)
         binding = WebsiteInput(work_id=work.id, library_id=library.id, season=season, rule_id=rule.id, source=data.source,
-            road=data.road, road_name=roads[data.road]["name"], episode_offset=previous.get("episode_offset", 0),
-            mappings=previous.get("mappings", {})).model_dump()
-        set_setting(db, key, {**saved, str(binding["season"]): binding})
+            road=data.road, road_name=roads[data.road]["name"], episode_offset=offset,
+            mappings=previous.get("mappings", {}), label=previous.get("label") or data.source_title)
+        save_website_source(db, binding)
         return work.id

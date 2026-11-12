@@ -9,6 +9,7 @@ import { Pagination } from "./pagination";
 import { SourceSearch } from "./source-search";
 import { VideoPlayer } from "./video-player";
 import { SourceImport } from "./source-import";
+import { sameWebsite, sourceBindingUrl, websiteSourceLabel, websiteSources } from "../lib/website-sources";
 
 export default function PlaybackPage() {
   const [params] = useSearchParams(), location = useLocation(), navigate = useNavigate();
@@ -38,16 +39,18 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
   const [initialized, setInitialized] = useState(false), [searching, setSearching] = useState(false);
   const [importIntent, setImportIntent] = useState<"collect" | "download" | null>(null);
   const [source, setSource] = useState<Row | null>(resume.source || null), [mode, setMode] = useState(resume.mode || "local");
-  const binding = useQuery({ queryKey: ["source-binding", source?.rule_id, source?.source],
-    queryFn: ({ signal }) => api<Row | null>(`/resources/binding?rule_id=${encodeURIComponent(source!.rule_id)}&source=${encodeURIComponent(source!.source)}`, { signal }), enabled: !!source });
+  const [season, setSeason] = useState(resume.season ?? 1), [road, setRoad] = useState(resume.road ?? 0);
+  const sourceSeason = source?.season ?? source?.target_season ?? (work.id ? season : undefined);
+  const binding = useQuery({ queryKey: ["source-binding", source?.rule_id, source?.source, work.id, sourceSeason],
+    queryFn: ({ signal }) => api<Row | null>(sourceBindingUrl(source!, work.id, sourceSeason), { signal }), enabled: !!source });
   const workId = work.id || binding.data?.work_id || "";
   const detail = useQuery({ queryKey: ["work", workId], queryFn: ({ signal }) => api<Row>(`/works/${workId}?compact=true`, { signal }), enabled: !!workId });
-  const [season, setSeason] = useState(resume.season ?? 1), [road, setRoad] = useState(resume.road ?? 0);
   const [episodeKey, setEpisodeKey] = useState(resume.episodeKey || ""), [page, setPage] = useState(resume.page || 1);
   const [playing, setPlaying] = useState<Row | null>(null), [error, setError] = useState(""), [resolving, setResolving] = useState(false), [retry, setRetry] = useState(0);
   const title = detail.data?.title || work.title || "播放";
   const files: Row[] = (detail.data?.files || []).filter((f: Row) => f.state !== "missing").sort((a: Row, b: Row) => (a.season ?? 1) - (b.season ?? 1) || (a.episode ?? 0) - (b.episode ?? 0));
   const seasons = [...new Set<number>(files.map(f => f.season ?? 1))];
+  const savedSources = websiteSources(detail.data);
   useEffect(() => {
     const previous = document.title;
     document.title = `${title} · AniTrack`;
@@ -57,13 +60,13 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
   useEffect(() => {
     if (initialized || (workId && !detail.data)) return;
     const local = (detail.data?.files || []).filter((f: Row) => f.state !== "missing");
-    const saved = Object.values(detail.data?.website_bindings || {})[0] as Row | undefined;
+    const saved = savedSources[0];
     if (resume.mode === "website" && resume.source?.rule_id && resume.source?.source) setMode("website");
     else if (local.length) {
       const previous = local.find((f: Row) => f.id === resume.episodeKey);
       setMode("local");
       setSeason(previous?.season ?? (local.some((f: Row) => (f.season ?? 1) === resume.season) ? resume.season : Math.min(...local.map((f: Row) => f.season ?? 1))));
-    } else if (saved) { setMode("website"); setSource(saved); setRoad(saved.road || 0); }
+    } else if (saved) { setMode("website"); setSource(saved); setRoad(saved.road || 0); setSeason(saved.season ?? 1); }
     else { setMode("website"); setSearching(true); }
     setInitialized(true);
   }, [initialized, workId, detail.data, resume]);
@@ -102,7 +105,7 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
   }, [selection, retry]);
   function resetEpisode() { setEpisodeKey(""); setPage(1); }
   function choose(index: number) { setEpisodeKey(episodes[index].id || episodes[index].url); setPage(Math.floor(index / 20) + 1); }
-  function pick(next: Row) { setSource(next); setMode("website"); setRoad(0); resetEpisode(); setSearching(false); }
+  function pick(next: Row) { setSource(next); setMode("website"); setRoad(next.road || 0); setSeason(next.season ?? next.target_season ?? 1); resetEpisode(); setSearching(false); }
   return <main className="watch-page">
     <header className="watch-header">
       <Button variant="ghost" onClick={onBack}><ArrowLeft size={19} />返回</Button>
@@ -129,6 +132,9 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
           <button className={mode === "website" ? "active" : ""} onClick={() => { setMode("website"); setSearching(!source); resetEpisode(); }}>在线播放</button>
         </div><Button size="sm" variant="ghost" onClick={() => setSearching(true)}><RefreshCw size={14} />换源</Button></div>
         {mode === "local" ? <Field label="季"><select value={season} onChange={e => { setSeason(Number(e.target.value)); resetEpisode(); }}>{seasons.map(s => <option key={s} value={s}>{s === 0 ? "特别篇" : `第 ${s} 季`}</option>)}</select></Field> : <Field label="线路"><select value={road} onChange={e => { setRoad(Number(e.target.value)); resetEpisode(); }}>{roads.data?.map((r, i) => <option key={i} value={i}>{r.name}</option>)}</select></Field>}
+        {mode === "website" && savedSources.length > 1 && <Field label="已录入来源"><select value={savedSources.findIndex(item => item.season === season && sameWebsite(item, source))} onChange={e => {
+          const item = savedSources[Number(e.target.value)]; if (item) pick(item);
+        }}><option value={-1} disabled>请选择</option>{savedSources.map((item, index) => <option key={index} value={index}>{websiteSourceLabel(item)}</option>)}</select></Field>}
         <div className="watch-episode-heading"><h2>剧集</h2><span>{episodes.length}</span></div>
         {mode === "website" && roads.isLoading ? <Loading /> : roads.error && mode === "website" ? <ErrorState error={roads.error} retry={() => roads.refetch()} /> : !episodes.length ? <Empty title="暂无剧集" description="" /> : <div className="playback-episodes">{episodes.slice((currentPage - 1) * 20, currentPage * 20).map((item, index) => <button key={item.id || item.url || index} title={item.title} aria-current={episode === (currentPage - 1) * 20 + index ? "true" : undefined} className={episode === (currentPage - 1) * 20 + index ? "active" : ""} onClick={() => choose((currentPage - 1) * 20 + index)}>{item.title}</button>)}</div>}
         <Pagination page={currentPage} total={episodes.length} onChange={setPage} />
@@ -136,7 +142,7 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
     </div>}
     {importIntent && source && <SourceImport source={{ ...source, work_id: workId || source.work_id, kind: detail.data?.kind || work.kind || source.kind,
       metadata_identity: work.tmdb ? { provider: "tmdb", external_id: work.tmdb, title } : work.subject ? { provider: "bangumi", external_id: work.subject, title } : undefined,
-      title, road, requested_episode_id: selected?.id || selected?.url, target_season: binding.data?.target_season ?? season,
+      title, road, requested_episode_id: selected?.id || selected?.url, target_season: sourceSeason ?? binding.data?.target_season,
       library_id: binding.data?.library_id || detail.data?.library_id }} intent={importIntent} onClose={() => setImportIntent(null)} />}
   </main>;
 }

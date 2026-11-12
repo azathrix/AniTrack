@@ -11,7 +11,8 @@ from sqlalchemy import delete, select
 
 from .db import get_setting, session, set_setting
 from .media import bind_identity
-from .identities import bangumi_seasons, bind_season_identity
+from .identities import bangumi_bindings, bind_season_identity
+from .season_metadata import reconcile_subject, regular_episodes
 from .models import Episode, ExternalIdentity, Season, Work
 from .network import client, provider_config
 
@@ -210,7 +211,8 @@ class Bangumi:
 PROVIDERS = {"tmdb": TMDB, "bangumi": Bangumi}
 
 
-def save_metadata(db, data: dict, work_id=None, library_id=None, *, refresh=False, target_season=None):
+def save_metadata(db, data: dict, work_id=None, library_id=None, *, refresh=False, target_season=None,
+        binding_mode="replace", replace_subject=None, episode_offset=None):
     work = db.get(Work, work_id) if work_id else None
     new_work = work is None
     if work_id and not work:
@@ -220,7 +222,7 @@ def save_metadata(db, data: dict, work_id=None, library_id=None, *, refresh=Fals
     if refresh and work:
         active = metadata_source(db, work.id).get("provider")
         season_refresh = data.get("provider") == "bangumi" and target_season is not None and str(
-            data.get("external_id") or data.get("external_ids", {}).get("bangumi")) == bangumi_seasons(db, work.id).get(target_season)
+            data.get("external_id") or data.get("external_ids", {}).get("bangumi")) in {key for key, part in bangumi_bindings(db, work.id).items() if part["season"] == target_season}
         if active and data.get("provider") and data["provider"] != active and not season_refresh:
             return work
     new_tmdb = data.get("external_ids", {}).get("tmdb")
@@ -255,8 +257,8 @@ def save_metadata(db, data: dict, work_id=None, library_id=None, *, refresh=Fals
     update_work = not season_subject or new_work or not work.confirmed
     if provider == "bangumi" and work.kind == "tv":
         subject_id = str(data.get("external_id") or data.get("external_ids", {}).get("bangumi", ""))
-        known_seasons = bangumi_seasons(db, work.id)
-        existing_season = next((n for n, value in known_seasons.items() if value == subject_id), None)
+        known_bindings = bangumi_bindings(db, work.id)
+        existing_season = known_bindings.get(subject_id, {}).get("season")
         season_number = target_season if target_season is not None else existing_season
         if season_number is None:
             if not new_work and work.confirmed:
@@ -266,8 +268,12 @@ def save_metadata(db, data: dict, work_id=None, library_id=None, *, refresh=Fals
             raise ValueError("目标季不正确")
         if existing_season is not None and existing_season != season_number:
             raise ValueError("该 Bangumi 条目已绑定其他季，请先修正原有对应关系")
-        if policy.get("provider") == "bangumi" and policy.get("season", 1) == season_number:
+        if policy.get("provider") == "bangumi" and policy.get("season", 1) == season_number and (
+                not policy.get("external_id") or policy["external_id"] in {subject_id, replace_subject} or
+                (binding_mode == "replace" and len([p for p in known_bindings.values() if p["season"] == season_number]) == 1)):
             update_work = True
+        episode_offset, parts = reconcile_subject(db, work, season_number, {**data, "external_id": subject_id},
+            mode=binding_mode, replace_subject=replace_subject, episode_offset=episode_offset)
         data = {**data, "seasons": [{"number": season_number, "title": data["title"], "poster": data.get("poster", ""),
             "external_ids": {"bangumi": subject_id}}], "episodes": []}
         for item in data.get("source_episodes", []):
@@ -280,7 +286,7 @@ def save_metadata(db, data: dict, work_id=None, library_id=None, *, refresh=Fals
                 aired = date.fromisoformat(aired).isoformat() if aired else None
             except (ValueError, TypeError):
                 aired = None
-            data["episodes"].append({"season": season_number, "number": int(number),
+            data["episodes"].append({"season": season_number, "number": int(number) + episode_offset,
                 "title": item.get("title", ""), "air_date": aired, "external_ids": {"bangumi": str(item["id"])}})
         if update_work:
             policy = {**policy, "season": season_number, "external_id": subject_id}
@@ -291,22 +297,21 @@ def save_metadata(db, data: dict, work_id=None, library_id=None, *, refresh=Fals
         from .airing import store_airing
         tmdb_season = db.scalar(select(Season).where(Season.work_id == work.id, Season.number == season_number)) if season_subject else None
         if not season_subject or not (tmdb_season and tmdb_season.external_ids.get("tmdb")):
-            store_airing(db, work.id, data, season_number if season_subject else 1)
+            airing_data = data
+            if season_subject:
+                episodes = [{**e, "number": n} for part in parts for n, e in
+                    regular_episodes(part.get("episodes", []), part.get("episode_offset", 0)).items()]
+                total = sum(p.get("episode_count", 0) for p in parts) if all(p.get("episode_count") for p in parts) else 0
+                airing_data = {**data, "source_episodes": episodes, "episode_count": total}
+            store_airing(db, work.id, airing_data, season_number if season_subject else 1)
     for field in ["title", "original_title", "year", "overview", "poster", "backdrop", "rating", "genres", "related"]:
         if update_work and field not in policy.get("locked_fields", []) and field in data and (data[field] not in (None, "", []) or field == "related"):
             setattr(work, field, data[field])
     if library_id:
         work.library_id = library_id
     work.confirmed = True
-    if "source_episodes" in data:
-        key = "source_episodes:" + work.id + ":bangumi"
-        saved = get_setting(db, key)
-        if season_subject:
-            subjects = {**saved.get("subjects", {}), str(season_number): {"external_id": subject_id,
-                "episodes": data["source_episodes"], "related": data.get("related", [])}}
-            set_setting(db, key, {**saved, "subjects": subjects})
-        else:
-            set_setting(db, key, {"episodes": data["source_episodes"]})
+    if "source_episodes" in data and not season_subject:
+        set_setting(db, "source_episodes:" + work.id + ":bangumi", {"episodes": data["source_episodes"]})
     for provider, identity in data.get("external_ids", {}).items():
         if not (season_subject and provider == "bangumi"):
             bind_identity(db, work, provider, identity)
@@ -322,9 +327,11 @@ def save_metadata(db, data: dict, work_id=None, library_id=None, *, refresh=Fals
             db.flush()
             seasons[values["number"]] = season
         for key in ["title", "poster"]:
-            if values.get(key) and not (season_subject and season.external_ids.get("tmdb")):
+            if values.get(key) and not (season_subject and (season.external_ids.get("tmdb") or season.external_ids.get("bangumi") != subject_id)):
                 setattr(season, key, values[key])
         for source, identity in values.get("external_ids", {}).items():
+            if season_subject and source == "bangumi":
+                continue
             previous = season.external_ids.get(source)
             if previous and str(previous) != str(identity):
                 for episode in db.scalars(select(Episode).where(Episode.work_id == work.id, Episode.season == season.number)):
@@ -342,6 +349,9 @@ def save_metadata(db, data: dict, work_id=None, library_id=None, *, refresh=Fals
                     episode.external_ids = {**(episode.external_ids or {}), **values[key]}
                 elif not (season_subject and (episode.external_ids or {}).get("tmdb")):
                     setattr(episode, key, values[key])
+        episode.source_info = {k: v for k, v in (episode.source_info or {}).items() if k != "metadata_retired"}
+        if season_subject:
+            episode.source_info = {**(episode.source_info or {}), "bangumi_subject": subject_id}
         if values.get("air_date") and episode.source_info:
             episode.source_info = {**episode.source_info, "provisional": False}
     return work

@@ -1742,6 +1742,44 @@
         }
       }
     },
+    "/api/v1/discover/associations": {
+      "post": {
+        "summary": "Discover Associations",
+        "operationId": "discover_associations_api_v1_discover_associations_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Data"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/discover/cinema": {
       "get": {
         "summary": "Discover Cinema",
@@ -3550,8 +3588,133 @@
               "type": "string",
               "title": "Source"
             }
+          },
+          {
+            "name": "work_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Work Id"
+            }
+          },
+          {
+            "name": "season",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Season"
+            }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/works/{identity}/website-sources": {
+      "put": {
+        "summary": "Save Work Source",
+        "operationId": "save_work_source_api_v1_works__identity__website_sources_put",
+        "parameters": [
+          {
+            "name": "identity",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identity"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebsiteInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete Work Source",
+        "operationId": "delete_work_source_api_v1_works__identity__website_sources_delete",
+        "parameters": [
+          {
+            "name": "identity",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Identity"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebsiteSourceDeleteInput"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -4988,11 +5151,48 @@
             "title": "External Id",
             "default": ""
           },
+          "episode_offset": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9999.0,
+                "minimum": -9999.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episode Offset"
+          },
+          "source_episode_offset": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 9999.0,
+                "minimum": -9999.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Episode Offset"
+          },
+          "allow_new": {
+            "type": "boolean",
+            "title": "Allow New",
+            "default": false
+          },
           "road": {
             "type": "integer",
             "minimum": 0.0,
             "title": "Road",
             "default": 0
+          },
+          "source_title": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Source Title",
+            "default": ""
           }
         },
         "type": "object",
@@ -5291,6 +5491,12 @@
             },
             "type": "object",
             "title": "Mappings"
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 100,
+            "title": "Label",
+            "default": ""
           }
         },
         "type": "object",
@@ -5302,6 +5508,32 @@
           "source"
         ],
         "title": "WebsiteInput"
+      },
+      "WebsiteSourceDeleteInput": {
+        "properties": {
+          "rule_id": {
+            "type": "string",
+            "title": "Rule Id"
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Source"
+          },
+          "season": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Season"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rule_id",
+          "source",
+          "season"
+        ],
+        "title": "WebsiteSourceDeleteInput"
       },
       "WorkView": {
         "properties": {

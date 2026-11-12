@@ -1,13 +1,14 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, post, put, type Row } from "../api";
 import { Button } from "./ui/button";
 import { Dialog } from "./ui/dialog";
-import { Badge, CheckBox, Empty, Field, Loading, Poster, useAction } from "./shared";
+import { Badge, CheckBox, Empty, ErrorState, Field, Loading, Poster, useAction } from "./shared";
 import { DownloadForm } from "./dialogs";
 import { bytes } from "../lib/utils";
 import { SourceSearch } from "./source-search";
 import { Pagination } from "./pagination";
+import { episodeMappingHint, sameWebsite, websiteSourceLabel, websiteSources } from "../lib/website-sources";
 
 export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mode = "completion", initialSource }: {
   work?: Row; onClose?: () => void; onSubmitted?: () => void; inline?: boolean; mode?: "completion" | "follow"; initialSource?: Row;
@@ -24,6 +25,12 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     [quality, setQuality] = useState<Record<string, Row>>({}),
     { run, busy } = useAction();
   const [episodePage, setEpisodePage] = useState(1);
+  const [label, setLabel] = useState(initialSource?.label || "");
+  const sourceRequest = useRef(0);
+  const targetDetail = useQuery({ queryKey: ["work", target?.id],
+    queryFn: ({ signal }) => api<Row>(`/works/${target!.id}?compact=true`, { signal }), enabled: !!target?.id && target.id !== work?.id });
+  const targetInfo = target?.id === work?.id ? work : targetDetail.data;
+  const savedSources = websiteSources(targetInfo).filter(item => item.season === Number(season));
   const movie = target?.kind === "movie";
   const { data: libraries = [] } = useQuery({ queryKey: ["libraries"], queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }) });
   const { data: works = [] } = useQuery({ queryKey: ["works", "binding"], queryFn: ({ signal }) => api<Row[]>("/works", { signal }) });
@@ -41,24 +48,35 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     if (result) setSearchId(result.id);
   }
   async function choose(group: Row, item: Row) {
+    const request = ++sourceRequest.current;
+    const saved = savedSources.find(binding => sameWebsite(binding, { ...item, rule_id: group.rule_id }));
+    item = { ...saved, ...item };
     setPicked({ ...item, group }); setRoads([]); setRoad(0); setPreview(null); setFollowed(false); setMappings(item.mappings || {});
     setOffset(String(item.episode_offset ?? 0));
-    setMetadataQ(item.title); setCandidates([]);
+    setLabel(item.label ?? item.title?.slice(0, 100) ?? "");
+    if (item.library_id) setLibrary(item.library_id);
+    setMetadataQ(item.title || target?.title || ""); setCandidates([]);
     if (group.kind !== "rss") {
       const result = await run(() => api<Row[]>(`/rules/${group.rule_id}/chapters?source=${encodeURIComponent(item.source)}`), "", []);
-      if (result) { setRoads(result); setRoad(item.road || 0); }
+      if (result && request === sourceRequest.current) { setRoads(result); setRoad(item.road || 0); }
     }
   }
   useEffect(() => {
     if (initialSource) void choose({ rule_id: initialSource.rule_id, name: initialSource.rule_name || "", kind: "website" }, initialSource);
+    return () => { sourceRequest.current++; };
   }, []);
   const input = () => ({ work_id: target?.id, library_id: library, season: Number(season),
     rule_id: picked?.group.rule_id, source: picked?.source, road, road_name: roads[road]?.name,
-    episode_offset: Number(offset), mappings });
-  const ready = !!(target?.confirmed && library && season !== "" && roads[road]);
+    episode_offset: Number(offset), mappings, label });
+  const ready = !!(target?.confirmed && targetInfo && library && season !== "" && roads[road]);
   const inputKey = JSON.stringify(input());
   const canPreview = ready && picked?.group.kind !== "rss";
   const currentPreview = preview?._input === inputKey ? preview : null;
+  const currentSubscription = targetInfo?.subscriptions?.find((item: Row) => item.enabled && item.work_id === target?.id
+    && item.season === Number(season) && sameWebsite(item.binding, input()));
+  const unchangedSubscription = currentSubscription && currentSubscription.library_id === library
+    && (currentSubscription.binding.road || 0) === road && (currentSubscription.binding.episode_offset || 0) === Number(offset)
+    && (currentSubscription.binding.label || "") === label && JSON.stringify(currentSubscription.binding.mappings || {}) === JSON.stringify(mappings);
   async function inspect(entry: Row) {
     if (!currentPreview) return;
     const id = `${currentPreview.preview_id}:${entry.id}`;
@@ -72,7 +90,7 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
   }
   useEffect(() => {
     let active = true;
-    setPreview(null); setSelected([]); setPreviewError(""); setEpisodePage(1);
+    setPreview(null); setSelected([]); setPreviewError(""); setEpisodePage(1); setFollowed(false);
     if (!canPreview) return;
     const timer = setTimeout(() => {
       post("/completion/preview", JSON.parse(inputKey)).then((result) => {
@@ -88,8 +106,8 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
   }, [inputKey, canPreview, refresh, movie]);
   async function follow() {
     const { work_id, library_id, season, ...binding } = input();
-    const existing = mode === "follow" && work?.subscriptions?.find((s: Row) => s.enabled && s.season === season);
-    const result = await run(() => (existing ? put(`/subscriptions/${existing.id}`, { ...existing, binding, library_id }) : post("/subscriptions", { kind: "kazumi", work_id, library_id, season, binding,
+    const existing = targetInfo?.subscriptions?.find((s: Row) => s.enabled && s.work_id === work_id && s.season === season && sameWebsite(s.binding, binding));
+    const result = await run(() => (existing ? put(`/subscriptions/${existing.id}`, { ...existing, work_id, season, binding: { ...existing.binding, ...binding }, library_id }) : post("/subscriptions", { kind: "kazumi", work_id, library_id, season, binding,
       schedule_kind: "daily", timezone: defaults?.timezone || "Asia/Hong_Kong" })), "已追番");
     if (result) { setFollowed(true); if (mode === "follow") submitted(); }
   }
@@ -102,13 +120,16 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     <div className="form-grid">
       <Field label="关联作品"><select value={target?.id || ""} onChange={(e) => {
         const selected = works.find((w) => w.id === e.target.value) || null;
-        setTarget(selected); setPreview(null); if (selected?.library_id) setLibrary(selected.library_id);
+        setTarget(selected); setPreview(null); setMappings({}); setOffset("0"); setFollowed(false);
+        setLibrary(selected?.library_id || "");
       }}><option value="">新作品 · 在下方匹配</option>{works.map((w) => <option key={w.id} value={w.id}>{w.title}{w.year ? ` (${w.year})` : ""}</option>)}</select></Field>
       <Field label="归档媒体库"><select value={library} onChange={(e) => { setLibrary(e.target.value); setPreview(null); }}>
         <option value="">请选择</option>{libraries.filter((l) => l.kind === (target?.kind || "tv")).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}</select></Field>
       {!movie && <Field label="目标季"><input type="number" min="0" value={season} onChange={(e) => { setSeason(e.target.value); setPreview(null); }} /></Field>}
-      {!movie && picked?.group.kind !== "rss" && <Field label="集数偏移"><input title="例如第 13 集对应第 1 集，填写 -12" type="number" value={offset} onChange={(e) => { setOffset(e.target.value); setPreview(null); }} /></Field>}
+      {!movie && picked?.group.kind !== "rss" && <Field label="集数偏移" hint={episodeMappingHint(Number(offset))}><input title="例如来源第 1 集对应本地第 13 集，填写 12" type="number" value={offset} onChange={(e) => { setOffset(e.target.value); setPreview(null); }} /></Field>}
+      {picked?.group.kind !== "rss" && <Field label="来源备注"><input maxLength={100} placeholder="例如：上半部、下半部" value={label} onChange={e => setLabel(e.target.value)} /></Field>}
     </div>
+    {targetDetail.error && target?.id !== work?.id && <ErrorState error={targetDetail.error} retry={() => targetDetail.refetch()} />}
     {!target?.confirmed && <>
       <form className="search-toolbar" onSubmit={async (e) => { e.preventDefault();
         const result = await run(() => api<Row[]>(`/metadata/search?provider=${metadataProvider}&kind=${target?.kind || "tv"}&q=${encodeURIComponent(metadataQ)}`), "", []);
@@ -119,6 +140,10 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     </>}
   </section>;
   const content = <>
+    {!!savedSources.length && <Field label="已录入来源"><select value={savedSources.findIndex(item => sameWebsite(item, { ...picked, rule_id: picked?.group.rule_id }))} onChange={e => {
+      const item = savedSources[Number(e.target.value)];
+      if (item) void choose({ rule_id: item.rule_id, name: item.rule_name || "", kind: "website" }, item);
+    }}><option value={-1} disabled>请选择</option>{savedSources.map((item, index) => <option key={index} value={index}>{websiteSourceLabel(item)}</option>)}</select></Field>}
     {!picked && <>
     <form className="search-toolbar" onSubmit={find}><input aria-label="搜索资源" placeholder="作品名" required value={q} onChange={(e) => setQ(e.target.value)} />
       <Button disabled={busy}>搜索</Button></form>
@@ -178,7 +203,8 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
             <Pagination page={episodePage} total={currentPreview.entries.length} onChange={setEpisodePage} />
           </section>}
           <div className="dialog-footer source-import-footer">{mode === "completion" && <span className="muted">已选 {currentPreview ? selected.length : 0} {movie ? "项" : "集"}</span>}
-            {!movie && !work?.airing?.[String(season)]?.ended && <Button variant="outline" disabled={busy || !ready || followed} onClick={follow}>{followed ? "已追番" : "追番"}</Button>}
+            {!currentSubscription && <Button variant="outline" disabled={busy || !currentPreview} onClick={() => run(() => put(`/works/${target!.id}/website-sources`, input()), "来源已保存")}>保存来源</Button>}
+            {!movie && !targetInfo?.airing?.[String(season)]?.ended && <Button variant="outline" disabled={busy || !currentPreview || followed || unchangedSubscription} onClick={follow}>{followed || unchangedSubscription ? "已追番" : currentSubscription ? "保存追番设置" : "追番"}</Button>}
             {mode === "completion" && <Button disabled={busy || !currentPreview || !selected.length} onClick={async () => {
               const result = await run(() => post("/completion/submit", { preview_id: currentPreview!.preview_id, selected_ids: selected }), "已加入下载");
               if (result) submitted();
@@ -210,6 +236,7 @@ export function WebsiteSubscriptionForm({ item, onClose }: { item: Row; onClose:
       const result = await run(() => put(`/subscriptions/${item.id}`, { ...form, downloader_id: null }), "已保存"); if (result) onClose();
     }}>
       <Field label="来源"><div className="toolbar-actions"><select value={form.binding.rule_id} onChange={(e) => bind("rule_id", e.target.value)}>{rules.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select><Button type="button" variant="outline" onClick={() => setSearching(true)}>搜索</Button></div></Field>
+      <Field label="来源备注"><input maxLength={100} placeholder="例如：上半部、下半部" value={form.binding.label || ""} onChange={e => setForm({ ...form, binding: { ...form.binding, label: e.target.value } })} /></Field>
       <Field label="作品页面"><input required value={form.binding.source} onChange={(e) => bind("source", e.target.value)} /></Field>
       <Field label="线路"><div className="toolbar-actions"><select value={form.binding.road || 0} onChange={e => bind("road", Number(e.target.value))}>{roads.data ? roads.data.map((road, index) => <option key={index} value={index}>{road.name}</option>) : <option value={form.binding.road || 0}>{form.binding.road_name || `线路 ${Number(form.binding.road || 0) + 1}`}</option>}</select><Button type="button" variant="outline" disabled={roads.isFetching || !form.binding.source || !form.binding.rule_id} onClick={() => roads.refetch()}>获取线路</Button></div></Field>
       {roads.error && <p className="form-error">{roads.error.message}</p>}

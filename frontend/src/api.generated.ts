@@ -655,6 +655,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/discover/associations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Discover Associations */
+        post: operations["discover_associations_api_v1_discover_associations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/discover/cinema": {
         parameters: {
             query?: never;
@@ -1341,6 +1358,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/works/{identity}/website-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Save Work Source */
+        put: operations["save_work_source_api_v1_works__identity__website_sources_put"];
+        post?: never;
+        /** Delete Work Source */
+        delete: operations["delete_work_source_api_v1_works__identity__website_sources_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/resources/search/{identity}/retry": {
         parameters: {
             query?: never;
@@ -1947,11 +1982,25 @@ export interface components {
              * @default
              */
             external_id: string;
+            /** Episode Offset */
+            episode_offset?: number | null;
+            /** Source Episode Offset */
+            source_episode_offset?: number | null;
+            /**
+             * Allow New
+             * @default false
+             */
+            allow_new: boolean;
             /**
              * Road
              * @default 0
              */
             road: number;
+            /**
+             * Source Title
+             * @default
+             */
+            source_title: string;
         };
         /** SubscriptionInput */
         SubscriptionInput: {
@@ -2119,6 +2168,20 @@ export interface components {
             mappings?: {
                 [key: string]: number;
             };
+            /**
+             * Label
+             * @default
+             */
+            label: string;
+        };
+        /** WebsiteSourceDeleteInput */
+        WebsiteSourceDeleteInput: {
+            /** Rule Id */
+            rule_id: string;
+            /** Source */
+            source: string;
+            /** Season */
+            season: number;
         };
         /** WorkView */
         WorkView: {
@@ -3528,6 +3591,41 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    discover_associations_api_v1_discover_associations_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -4980,12 +5078,84 @@ export interface operations {
             query: {
                 rule_id: string;
                 source: string;
+                work_id?: string | null;
+                season?: number | null;
             };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_work_source_api_v1_works__identity__website_sources_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                identity: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebsiteInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_work_source_api_v1_works__identity__website_sources_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                identity: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebsiteSourceDeleteInput"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

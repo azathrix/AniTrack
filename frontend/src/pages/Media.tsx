@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDownToLine,
   ArrowLeft,
@@ -43,6 +43,8 @@ import {
 } from "../components/dialogs";
 import { WebsiteSubscriptionForm } from "../components/resource-browser";
 import { bytes } from "../lib/utils";
+import { websiteSources } from "../lib/website-sources";
+import { WorkSources } from "../components/work-sources";
 import { OrganizationGroups } from "../components/organization-groups";
 import { Pagination } from "../components/pagination";
 import { CinemaPanel } from "./Cinema";
@@ -307,6 +309,7 @@ export function WorkDetail({
     [filePage, setFilePage] = useState(1),
     [episodePage, setEpisodePage] = useState(1),
     [resources, setResources] = useState(false),
+    [selectedSource, setSelectedSource] = useState<Row | undefined>(),
     [follow, setFollow] = useState(false),
     [followSettings, setFollowSettings] = useState<Row | null>(null),
     [edit, setEdit] = useState(false),
@@ -320,16 +323,25 @@ export function WorkDetail({
       </Dialog>
     );
   const seasons = [
-      ...new Set<number>([...work.episodes.map((e: Row) => e.season), ...work.seasons.map((s: Row) => s.number)]),
+      ...new Set<number>([...work.episodes.map((e: Row) => e.season), ...work.seasons.map((s: Row) => s.number), ...websiteSources(work).map(item => item.season)]),
     ].sort((a, b) => a - b),
     currentSeason = season ?? seasons.find((s) => s > 0) ?? 1;
   const seasonEpisodes = work.episodes.filter((e: Row) => e.season === currentSeason);
   const currentSeasonInfo = work.seasons.find((s: Row) => s.number === currentSeason);
+  const seasonParts = (number: number): Row[] => {
+    const source = work.season_sources?.[String(number)];
+    const legacy = work.seasons.find((s: Row) => s.number === number)?.external_ids?.bangumi;
+    return source?.parts || (source?.external_id ? [source] : legacy ? [{ external_id: legacy }] : []);
+  };
   const currentEpisodePage = Math.min(episodePage, Math.max(1, Math.ceil(seasonEpisodes.length / 40)));
-  const following = work.subscriptions?.find((s: Row) => s.kind === "kazumi" && s.season === currentSeason && s.enabled);
+  const followings: Row[] = (work.subscriptions || []).filter((s: Row) => s.kind === "kazumi" && s.season === currentSeason && s.enabled);
+  const following = followings[0];
+  const currentSources = websiteSources(work).filter(item => item.season === currentSeason);
   async function toggleFollow() {
-    if (following) { const result = await run(() => post(`/subscriptions/${following.id}/cancel`), "已取消追番"); if (result) setTab("episodes"); return; }
-    const saved = work?.website_bindings?.[String(currentSeason)];
+    if (following) { setTab("follow"); return; }
+    setSelectedSource(undefined);
+    if (currentSources.length > 1) { setFollow(true); return; }
+    const saved = currentSources[0];
     if (!saved) { setFollow(true); return; }
     const { work_id, library_id, season, ...binding } = saved;
     const result = await run(() => post("/subscriptions", { kind: "kazumi", work_id, library_id, season, binding, schedule_kind: "daily" }), "已追番");
@@ -360,7 +372,7 @@ export function WorkDetail({
             </div>
             <div className="detail-actions">
               <Button variant="outline" onClick={() => play(work)}><Play size={16} />播放</Button>
-              <Button onClick={() => setResources(true)}>
+              <Button onClick={() => { setSelectedSource(work.website_bindings?.[String(currentSeason)]); setResources(true); }}>
                 <ArrowDownToLine size={16} />
                 补全资源
               </Button>
@@ -399,9 +411,14 @@ export function WorkDetail({
           >
             元数据
           </button>
-          {following && <button className={tab === "follow" ? "active" : ""} onClick={() => setTab("follow")}>追番设置</button>}
+          <button className={tab === "follow" ? "active" : ""} onClick={() => setTab("follow")}>来源管理</button>
         </div>
-        {tab === "follow" && following && <div className="detail-actions"><span>第 {currentSeason} 季 · {following.last_result}</span><Button variant="outline" onClick={() => setFollowSettings({ ...following, work })}>设置</Button><Button variant="outline" onClick={() => setFollow(true)}>更换来源</Button></div>}
+        {tab === "follow" && <>
+          {seasons.length > 1 && <div className="tabs compact">{seasons.map(number => <button key={number} className={currentSeason === number ? "active" : ""} onClick={() => setSeason(number)}>{number === 0 ? "特别篇" : `第 ${number} 季`}</button>)}</div>}
+          <WorkSources work={work} season={currentSeason} onSettings={setFollowSettings} onChoose={(source, mode) => {
+            setSelectedSource(source); if (mode === "follow") setFollow(true); else setResources(true);
+          }} />
+        </>}
         {tab === "episodes" && (
           <>
             <div className="episode-toolbar">
@@ -425,7 +442,8 @@ export function WorkDetail({
             </div>
             {work.kind === "tv" && <div className="section-title season-identities">
               <div className="id-pills">
-                {Object.entries(currentSeasonInfo?.external_ids || {}).map(([provider, value]) => <Badge key={provider}>{provider.toUpperCase()} 季度 {String(value)}</Badge>)}
+                {Object.entries(currentSeasonInfo?.external_ids || {}).filter(([provider]) => provider !== "bangumi").map(([provider, value]) => <Badge key={provider}>{provider.toUpperCase()} 季度 {String(value)}</Badge>)}
+                {seasonParts(currentSeason).map(part => <Badge key={part.external_id}>BANGUMI 季度 {part.external_id}{part.episode_offset ? ` · 偏移 ${part.episode_offset}` : ""}</Badge>)}
               </div>
               <Button variant="outline" size="sm" onClick={() => setSeasonMatch(currentSeason)}>绑定季度条目</Button>
             </div>}
@@ -500,7 +518,7 @@ export function WorkDetail({
               <Button variant="outline" disabled={busy || !work.metadata_source?.provider} onClick={() => run(() => post(`/works/${id}/refresh`), "已开始更新")}>更新</Button></div>
             {work.metadata_refresh?.error && <p className="form-error">{work.metadata_refresh.error}</p>}
             {work.kind === "tv" && <div className="table-wrap"><table><thead><tr><th>季度</th><th>TMDB 季度 ID</th><th>Bangumi 条目 ID</th><th /></tr></thead><tbody>
-              {work.seasons.map((s: Row) => <tr key={s.id}><td>{s.number === 0 ? "特别篇" : `第 ${s.number} 季`}</td><td>{s.external_ids.tmdb || "—"}</td><td>{s.external_ids.bangumi || "—"}</td><td><Button size="sm" variant="outline" onClick={() => setSeasonMatch(s.number)}>绑定</Button></td></tr>)}
+              {work.seasons.map((s: Row) => <tr key={s.id}><td>{s.number === 0 ? "特别篇" : `第 ${s.number} 季`}</td><td>{s.external_ids.tmdb || "—"}</td><td>{seasonParts(s.number).map(p => p.external_id).join("、") || "—"}</td><td><Button size="sm" variant="outline" onClick={() => setSeasonMatch(s.number)}>绑定</Button></td></tr>)}
             </tbody></table></div>}
             {work.related?.length > 0 && (
               <section>
@@ -582,10 +600,10 @@ export function WorkDetail({
                 </div>
               </details>
             )}
-            {Object.entries(work.season_sources || {}).map(([number, source]) => { const item = source as Row; return <details key={number}>
+            {Object.keys(work.season_sources || {}).flatMap(number => seasonParts(Number(number)).map(item => <details key={`${number}:${item.external_id}`}>
               <summary>第 {number} 季 · Bangumi {item.external_id} 来源分集（{item.episodes.length}）</summary>
               <div className="table-wrap"><table><thead><tr><th>来源 ID</th><th>原编号</th><th>标题</th></tr></thead><tbody>{item.episodes.map((e: Row) => <tr key={e.id}><td>{e.id}</td><td>{e.number}</td><td>{e.title}</td></tr>)}</tbody></table></div>
-            </details>; })}
+            </details>))}
             {work.mappings.length ? (
               <div className="table-wrap">
                 <table>
@@ -627,10 +645,10 @@ export function WorkDetail({
       {seasonMatch != null && <MatchDialog files={[]} work={work} seasonOnly={seasonMatch} onClose={() => setSeasonMatch(null)} />}
       {resources && (
         <ResourceBrowser work={{ ...work, metadata_source: { ...work.metadata_source, season: currentSeason } }}
-          initialSource={work.website_bindings?.[String(currentSeason)]} onClose={() => setResources(false)} onSubmitted={onClose} />
+          initialSource={selectedSource} onClose={() => setResources(false)} onSubmitted={onClose} />
       )}{" "}
       {follow && (
-        <ResourceBrowser work={{ ...work, metadata_source: { ...work.metadata_source, season: currentSeason } }} mode="follow" onClose={() => setFollow(false)} />
+        <ResourceBrowser work={{ ...work, metadata_source: { ...work.metadata_source, season: currentSeason } }} initialSource={selectedSource} mode="follow" onClose={() => setFollow(false)} />
       )}
       {followSettings && <WebsiteSubscriptionForm item={followSettings} onClose={() => setFollowSettings(null)} />}
       <Dialog title="编辑作品资料" open={edit} onClose={() => setEdit(false)}>
@@ -735,7 +753,18 @@ export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
     refetchOnMount: false,
   });
   useDiscoveryScroll(location.pathname + location.search, mode !== "cinema" && !!query.data);
-  const discoveries = [...new Map((query.data?.pages.flat() || []).map(item => [item.external_id, item])).values()];
+  const pendingIds = [...new Set((query.data?.pages.flat() || []).filter(item => item.grouping_pending).map(item => item.external_id))];
+  const associationBatches = Array.from({ length: Math.ceil(pendingIds.length / 24) }, (_, i) => pendingIds.slice(i * 24, i * 24 + 24));
+  const associations = useQueries({ queries: associationBatches.map(ids => {
+    return { queryKey: ["discover", "associations", ids], enabled: mode !== "cinema" && ids.length > 0,
+      queryFn: ({ signal }: { signal: AbortSignal }) => api<Row[]>("/discover/associations", { method: "POST", body: JSON.stringify({ ids }), signal }),
+      staleTime: 300000, retry: false };
+  }) });
+  const resolved = new Map(associations.flatMap(result => result.data || []).map(item => [item.external_id, item]));
+  const discoveries = [...new Map((query.data?.pages.flat() || []).map(item => {
+    const match = resolved.get(item.external_id);
+    return [item.external_id, match ? { ...item, ...match, group_matches: match.group_matches?.length ? match.group_matches : item.group_matches } : item];
+  })).values()];
   useEffect(() => {
     const target = loadMore.current;
     if (mode === "cinema" || !target || !query.hasNextPage || query.isFetching || query.isFetchNextPageError || selected) return;

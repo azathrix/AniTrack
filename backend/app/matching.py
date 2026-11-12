@@ -4,6 +4,7 @@ import unicodedata
 
 from sqlalchemy import delete, select
 
+from .catalog import active_episode
 from .db import session
 from .models import DownloadTask, Episode, EpisodeMapping, ExternalIdentity, MediaFile, Season, Subscription, Work
 
@@ -140,7 +141,7 @@ async def auto_match_scanned(file_ids):
                 continue
             seasons = list(db.scalars(select(Season.number).where(Season.work_id == work.id, Season.number > 0)))
             if len(seasons) == 1:
-                known = set(db.scalars(select(Episode.number).where(Episode.work_id == work.id, Episode.season == seasons[0])))
+                known = set(db.scalars(select(Episode.number).where(Episode.work_id == work.id, Episode.season == seasons[0], active_episode())))
                 if all(number in known for number in range(media.episode, (media.episode_end or media.episode) + 1)):
                     media.season = seasons[0]
     return {"automatically_matched": matched, "matching_errors": errors}

@@ -69,6 +69,13 @@ class WebsiteInput(BaseModel):
     road_name: str = ""
     episode_offset: int = 0
     mappings: dict[str, int] = Field(default_factory=dict)
+    label: str = Field(default="", max_length=100)
+
+
+class WebsiteSourceDeleteInput(BaseModel):
+    rule_id: str
+    source: str = Field(min_length=1, max_length=4096)
+    season: int = Field(ge=0)
 
 
 class SourceCollectInput(BaseModel):
@@ -80,8 +87,11 @@ class SourceCollectInput(BaseModel):
     season: int = Field(default=1, ge=0, le=999)
     provider: Literal["tmdb", "bangumi"] = "tmdb"
     external_id: str = ""
+    episode_offset: int | None = Field(default=None, ge=-9999, le=9999)
+    source_episode_offset: int | None = Field(default=None, ge=-9999, le=9999)
+    allow_new: bool = False
     road: int = Field(default=0, ge=0)
-
+    source_title: str = Field(default="", max_length=100)
 
 
 class DownloadEditInput(BaseModel):

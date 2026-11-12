@@ -23,7 +23,7 @@ class CinemaPages:
         def flushed(session, _):
             if any(isinstance(item, (Rule, Work, ExternalIdentity)) or
                    (isinstance(item, Setting) and (item.key in {"providers", "network"} or
-                    item.key.startswith("website_bindings:"))) for item in session.new | session.dirty | session.deleted):
+                    item.key.startswith(("website_bindings:", "website_sources:")))) for item in session.new | session.dirty | session.deleted):
                 session.info[changed_key] = True
 
         def committed(session):
