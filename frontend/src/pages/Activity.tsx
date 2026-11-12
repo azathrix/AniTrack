@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
   ChevronRight,
@@ -223,6 +223,8 @@ export function SubscriptionsPage({
 }
 
 export function DownloadsPage() {
+  const [params, setParams] = useSearchParams();
+  const requestedTask = params.get("task");
   const [seasonPages, setSeasonPages] = useState<Record<string, number>>({});
   const [add, setAdd] = useState(false),
     [editDownload, setEditDownload] = useState<Row | null>(null),
@@ -266,6 +268,15 @@ export function DownloadsPage() {
   const taskDetail = useQuery({ queryKey: ["download-detail", selected?.id],
     queryFn: ({ signal }) => api<Row>(`/downloads/${selected!.id}`, { signal }), enabled: managed && !!selected,
     refetchInterval: managed && selected ? 3000 : false });
+  useEffect(() => {
+    if (!requestedTask) return;
+    setScope("managed"); setSelected({ id: requestedTask, loadFiles: true }); setRemoteFiles([]); setSelectedFiles([]);
+    setParams(previous => { const next = new URLSearchParams(previous); next.delete("task"); return next; }, { replace: true });
+  }, [requestedTask, setParams]);
+  useEffect(() => {
+    const task = taskDetail.data;
+    if (selected?.loadFiles && task && task.id === selected.id) void detail(task);
+  }, [selected?.loadFiles, selected?.id, taskDetail.data]);
   const selectedTask = selected && { ...selected, ...(managed ? taskDetail.data : {}) };
   const sourceInfo = selectedTask?.source_info;
   const canAct = (item: Row, operation: string) => managed ? item.actions?.includes(operation) :

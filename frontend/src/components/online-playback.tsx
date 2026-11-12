@@ -27,9 +27,10 @@ export default function PlaybackPage() {
   const initialSource = params.get("rule") && params.get("source") ? { mode: "website", source: { rule_id: params.get("rule"), source: params.get("source"), rule_name: params.get("source_name") || "", title, poster: params.get("poster") || "", kind: params.get("kind") || "" } } : undefined;
   const saved = progress.data?.progress;
   const requestedSeason = /^\d+$/.test(params.get("season") || "") ? Number(params.get("season")) : undefined;
-  const savedSelection = requestedSeason != null && saved?.selection?.season !== requestedSeason
+  const requestedEpisode = /^\d+$/.test(params.get("episode") || "") ? Number(params.get("episode")) : undefined;
+  const savedSelection = requestedEpisode != null || (requestedSeason != null && saved?.selection?.season !== requestedSeason)
     ? { ...initialSource, season: requestedSeason } : saved?.selection || initialSource;
-  return <WatchScreen key={storageKey} work={{ id: workId, title, target_season: requestedSeason, subject: params.get("subject") || "", tmdb, poster: saved?.selection?.poster || params.get("poster") || "", kind: saved?.selection?.kind || params.get("kind") || "" }} storageKey={storageKey} savedSelection={savedSelection} generation={progress.data?.generation || 0} localFallback={!!progress.error} onBack={back} />;
+  return <WatchScreen key={`${storageKey}:${requestedSeason}:${requestedEpisode}`} work={{ id: workId, title, target_season: requestedSeason, target_episode: requestedEpisode, subject: params.get("subject") || "", tmdb, poster: saved?.selection?.poster || params.get("poster") || "", kind: saved?.selection?.kind || params.get("kind") || "" }} storageKey={storageKey} savedSelection={savedSelection} generation={progress.data?.generation || 0} localFallback={!!progress.error} onBack={back} />;
 }
 
 function WatchScreen({ work, storageKey, savedSelection, generation, localFallback, onBack }: { work: Row; storageKey: string; savedSelection?: Row; generation: number; localFallback: boolean; onBack: () => void }) {
@@ -49,7 +50,7 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
   const workId = work.id || binding.data?.work_id || "";
   const detail = useQuery({ queryKey: ["work", workId], queryFn: ({ signal }) => api<Row>(`/works/${workId}?compact=true`, { signal }), enabled: !!workId });
   const [episodeKey, setEpisodeKey] = useState(resume.episodeKey || ""), [page, setPage] = useState(resume.page || 1);
-  const [pendingEpisode, setPendingEpisode] = useState<{ season: number; number: number } | null>(null);
+  const [pendingEpisode, setPendingEpisode] = useState<{ season: number; number: number } | null>(work.target_episode == null ? null : { season: work.target_season ?? 1, number: work.target_episode });
   const [needsChoice, setNeedsChoice] = useState(resume.awaiting_episode ? "请选择剧集" : "");
   const [playing, setPlaying] = useState<Row | null>(null), [error, setError] = useState(""), [resolving, setResolving] = useState(false), [retry, setRetry] = useState(0);
   const title = detail.data?.title || work.title || "播放";
@@ -66,7 +67,14 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
     if (initialized || (workId && !detail.data)) return;
     const local = (detail.data?.files || []).filter((f: Row) => f.state !== "missing" && (work.target_season == null || f.season === work.target_season));
     const saved = work.target_season == null ? savedSources[0] : savedSources.find(item => item.season === work.target_season);
-    if (resume.mode === "website" && resume.source?.rule_id && resume.source?.source) setMode("website");
+    if (work.target_episode != null) {
+      const matches = local.filter((f: Row) => f.episode != null && f.episode <= work.target_episode && (f.episode_end ?? f.episode) >= work.target_episode);
+      if (matches.length === 1) {
+        setMode("local"); setSeason(matches[0].season); setEpisodeKey(matches[0].id); setPendingEpisode(null);
+        setPage(Math.floor(files.filter(f => f.season === matches[0].season).findIndex(f => f.id === matches[0].id) / 20) + 1);
+      } else if (saved && matches.length === 0) { setMode("website"); setSource(saved); setRoad(saved.road || 0); setSeason(saved.season); }
+      else { setPendingEpisode(null); setNeedsChoice("无法唯一定位这一集，请选择剧集"); setMode(local.length ? "local" : "website"); setSearching(!local.length); }
+    } else if (resume.mode === "website" && resume.source?.rule_id && resume.source?.source) setMode("website");
     else if (local.length) {
       const previous = local.find((f: Row) => f.id === resume.episodeKey);
       setMode("local");
@@ -127,6 +135,21 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
     setEpisodeKey(""); setPage(1);
   }
   function pick(next: Row) { preserveEpisode(); setSource(next); setMode("website"); setRoad(next.road || 0); setSeason(next.season ?? next.target_season ?? season); setSearching(false); }
+  function neighbor(direction: -1 | 1): number | undefined {
+    if (!selected) return;
+    const first = mode === "local" ? selected.episode : selected.local_episode;
+    const last = mode === "local" ? selected.episode_end ?? first : first;
+    const currentSeason = mode === "local" ? selected.season : selected.local_season;
+    if (!Number.isInteger(first) || first <= 0 || currentSeason == null) return;
+    const matches = episodes.map((entry, index) => ({ entry, index })).filter(({ entry }) => {
+      const start = mode === "local" ? entry.episode : entry.local_episode;
+      const end = mode === "local" ? entry.episode_end ?? start : start;
+      return (mode === "local" ? entry.season : entry.local_season) === currentSeason && start > 0
+        && (direction === 1 ? start === last + 1 : end === first - 1);
+    });
+    return matches.length === 1 ? matches[0].index : undefined;
+  }
+  const previousEpisode = neighbor(-1), nextEpisode = neighbor(1);
   return <main className="watch-page">
     <header className="watch-header">
       <Button variant="ghost" onClick={onBack}><ArrowLeft size={19} />返回</Button>
@@ -144,7 +167,7 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
         </div>
         {error && <div className="playback-error" role="alert"><span>{error}</span><Button variant="outline" size="sm" onClick={() => setRetry(value => value + 1)}>重试</Button></div>}
         <div className="watch-now"><div><h2>{selected?.title || "播放"}</h2>{mode === "website" && source?.rule_name && <span>{source.rule_name}</span>}</div>
-          <div className="toolbar-actions"><Button variant="outline" disabled={!selected || !episode} onClick={() => choose(episode - 1)}><ChevronLeft size={16} />上一集</Button><Button variant="outline" disabled={!selected || episode + 1 >= episodes.length} onClick={() => choose(episode + 1)}>下一集<ChevronRight size={16} /></Button></div>
+          <div className="toolbar-actions"><Button variant="outline" disabled={previousEpisode == null} onClick={() => previousEpisode != null && choose(previousEpisode)}><ChevronLeft size={16} />上一集</Button><Button variant="outline" disabled={nextEpisode == null} onClick={() => nextEpisode != null && choose(nextEpisode)}>下一集<ChevronRight size={16} /></Button></div>
         </div>
       </section>
       <aside className="watch-sidebar" aria-label="选集">

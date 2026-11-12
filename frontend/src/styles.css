@@ -3649,3 +3649,21 @@ td.file-title small {
   .work-source-actions .action-menu { flex: 0 0 auto; }
   body:has(.dialog-panel) .toast { bottom: calc(84px + env(safe-area-inset-bottom)); }
 }
+
+.completion-tools, .draft-status { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0; }
+.completion-tools .tabs { margin: 0; }
+.draft-status { color: var(--muted); font-size: 12px; }
+.completion-entry.completion-entry-compact { grid-template-columns: 20px minmax(0, 1fr) auto; }
+.completion-entry.completion-entry-follow { grid-template-columns: minmax(0, 1fr) auto 64px; }
+.completion-entry.completion-entry-follow.completion-entry-compact { grid-template-columns: minmax(0, 1fr) auto; }
+.entry-quality { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.entry-quality summary { cursor: pointer; }
+.season-parts { display: grid; gap: 10px; min-width: 0; }
+.season-parts strong { font-size: 13px; overflow-wrap: anywhere; }
+.season-parts small { display: block; margin-top: 4px; font-size: 12px; color: var(--muted); }
+.episode:disabled { cursor: default; }
+@media (max-width: 640px) {
+  .completion-entry-compact .badge, .completion-entry-follow .badge { grid-column: auto; grid-row: auto; }
+  .completion-entry-follow input[type=number] { grid-column: auto; grid-row: auto; }
+  .season-identities { align-items: start; gap: 12px; }
+}

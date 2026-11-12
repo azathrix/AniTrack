@@ -268,6 +268,36 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
             db.flush()
             return {"work_id": work.id, "library_id": library.id, "title": work.title, "source": rule.name}
 
+    @fixtures.post("/fixtures/episode-actions/{scope}")
+    def episode_actions_fixture(scope: str):
+        from app.db import session
+        from app.models import DownloadTask, Episode, MediaFile, Rule, Season
+        from app.schemas import WebsiteInput
+        from app.source_library import save_website_source
+        from sqlalchemy import select
+        data = website_fixture(scope)
+        website_counts[scope] = 4
+        with session() as db:
+            rule = db.scalar(select(Rule).where(Rule.name == data["source"]))
+            for number in (2, 3):
+                db.add(Season(work_id=data["work_id"], number=number, title=f"第 {number} 季"))
+            for season, number in ((1, 1), (1, 2), (1, 3), (1, 4), (2, 1)):
+                db.add(Episode(work_id=data["work_id"], season=season, number=number, title=f"第{number}集", air_date="2020-01-01"))
+            for season, episode, name in ((1, 1, "episode-1.mkv"), (None, None, "unclassified.mkv")):
+                path = media / f"website-{scope}" / name
+                path.write_bytes(b"TEST FIXTURE - NOT PLAYABLE VIDEO")
+                item = MediaFile(work_id=data["work_id"], library_id=data["library_id"], path=str(path), season=season, episode=episode, state="organized", size=path.stat().st_size, mtime=path.stat().st_mtime)
+                db.add(item)
+                db.flush()
+                if episode == 1:
+                    data["file_id"] = item.id
+            task = DownloadTask(work_id=data["work_id"], library_id=data["library_id"], season=1, episode=3, state="paused", title="第三集下载任务", uri="https://example.invalid/episode-3", resource_key=f"episode-actions:{scope}")
+            db.add(task)
+            db.flush()
+            for season in (1, 2):
+                save_website_source(db, WebsiteInput(work_id=data["work_id"], library_id=data["library_id"], rule_id=rule.id, source=f"http://127.0.0.1:8099/fixtures/site-show/{scope}", season=season))
+            return {**data, "task_id": task.id, "rule_id": rule.id}
+
     @fixtures.get("/fixtures/site-search/{scope}")
     def site_search(scope: str):
         return Response(f'<article><a href="/fixtures/site-show/{scope}">网站新番-{scope}</a></article>', media_type="text/html")

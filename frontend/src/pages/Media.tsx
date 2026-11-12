@@ -296,6 +296,7 @@ export function WorkDetail({
   onClose: () => void;
 }) {
   const play = usePlaybackNavigation();
+  const navigate = useNavigate();
   const query = useQuery({
       queryKey: ["work", id],
       queryFn: ({ signal }) => api<Row>(`/works/${id}?compact=true`, { signal }),
@@ -312,6 +313,7 @@ export function WorkDetail({
     [fileScope, setFileScope] = useState("season"),
     [episodePage, setEpisodePage] = useState(1),
     [resources, setResources] = useState(false),
+    [requestedEpisode, setRequestedEpisode] = useState<{ season: number; number: number }>(),
     [selectedSource, setSelectedSource] = useState<Row | undefined>(),
     [follow, setFollow] = useState(false),
     [followSettings, setFollowSettings] = useState<Row | null>(null),
@@ -337,6 +339,18 @@ export function WorkDetail({
     const legacy = work.seasons.find((s: Row) => s.number === number)?.external_ids?.bangumi;
     return source?.parts || (source?.external_id ? [source] : legacy ? [{ external_id: legacy }] : []);
   };
+  function partDescription(part: Row) {
+    const ids = new Set((part.episodes || []).map((entry: Row) => String(entry.id)));
+    const numbers = seasonEpisodes.filter((entry: Row) => ids.has(String(entry.external_ids?.bangumi))).map((entry: Row) => entry.number).sort((a: number, b: number) => a - b);
+    const ranges: number[][] = [];
+    for (const number of numbers) {
+      const last = ranges.at(-1);
+      if (last && last[1] + 1 === number) last[1] = number;
+      else ranges.push([number, number]);
+    }
+    return ranges.length ? `本地第 ${ranges.map(([start, end]) => start === end ? start : `${start}–${end}`).join("、")} 集`
+      : `来源第 ${Math.max(1, 1 - (part.episode_offset || 0))} 集 → 本地第 ${Math.max(1, 1 + (part.episode_offset || 0))} 集`;
+  }
   const currentEpisodePage = Math.min(episodePage, Math.max(1, Math.ceil(seasonEpisodes.length / 40)));
   const followings: Row[] = (work.subscriptions || []).filter((s: Row) => s.kind === "kazumi" && s.season === currentSeason && s.enabled);
   const following = followings[0];
@@ -367,16 +381,9 @@ export function WorkDetail({
             <p className="overview">
               {work.overview || "暂无简介"}
             </p>
-            <div className="id-pills">
-              {Object.entries(work.external_ids).filter(([key, value]) => !(key === "bangumi" && work.kind === "tv" && work.seasons.some((s: Row) => s.external_ids.bangumi === value))).map(([key, value]) => (
-                <Badge key={key}>
-                  {key.toUpperCase()}{work.kind === "tv" ? key === "bangumi" ? "（旧条目，待确认季度）" : " 作品" : ""} {String(value)}
-                </Badge>
-              ))}
-            </div>
             <div className="detail-actions">
               <Button variant="outline" onClick={() => play({ ...work, target_season: currentSeason })}><Play size={16} />播放</Button>
-              <Button onClick={() => { setSelectedSource(work.website_bindings?.[String(currentSeason)]); setResources(true); }}>
+              <Button onClick={() => { setRequestedEpisode(undefined); setSelectedSource(work.website_bindings?.[String(currentSeason)]); setResources(true); }}>
                 <ArrowDownToLine size={16} />
                 补全资源
               </Button>
@@ -407,7 +414,7 @@ export function WorkDetail({
             className={tab === "files" ? "active" : ""}
             onClick={() => setTab("files")}
           >
-            文件 <span>{work.files.length}</span>
+            文件 <span>{seasonFiles.length}</span>
           </button>
           <button
             className={tab === "metadata" ? "active" : ""}
@@ -423,7 +430,7 @@ export function WorkDetail({
         </div></div>}
         {tab === "follow" && <>
           <WorkSources work={work} season={currentSeason} onSettings={setFollowSettings} onChoose={(source, mode) => {
-            setSelectedSource(source); if (mode === "follow") setFollow(true); else setResources(true);
+            setRequestedEpisode(undefined); setSelectedSource(source); if (mode === "follow") setFollow(true); else setResources(true);
           }} />
         </>}
         {tab === "episodes" && (
@@ -437,21 +444,24 @@ export function WorkDetail({
               </div>
             </div>
             {work.kind === "tv" && <div className="section-title season-identities">
-              <div className="id-pills">
-                {Object.entries(currentSeasonInfo?.external_ids || {}).filter(([provider]) => provider !== "bangumi").map(([provider, value]) => <Badge key={provider}>{provider.toUpperCase()} 季度 {String(value)}</Badge>)}
-                {seasonParts(currentSeason).map(part => <Badge key={part.external_id}>BANGUMI 季度 {part.external_id}{part.episode_offset ? ` · 偏移 ${part.episode_offset}` : ""}</Badge>)}
+              <div className="season-parts">
+                {seasonParts(currentSeason).map((part, index) => <div key={part.external_id}><strong>{part.title || `季度条目 ${index + 1}`}</strong><small>{partDescription(part)}</small></div>)}
+                {!seasonParts(currentSeason).length && currentSeasonInfo?.title && <strong>{currentSeasonInfo.title}</strong>}
               </div>
               <Button variant="outline" size="sm" onClick={() => setSeasonMatch(currentSeason)}>绑定季度条目</Button>
             </div>}
-            {work.episodes.length ? (
+            {seasonEpisodes.length ? (
               <div className="episode-grid">
                 {seasonEpisodes.slice((currentEpisodePage - 1) * 40, currentEpisodePage * 40).map((e: Row) => (
                     <button
                       key={e.id}
                       className={`episode episode-${e.state}`}
-                      onClick={() =>
-                        e.state === "missing" && (setSelectedSource(work.website_bindings?.[String(currentSeason)]), setResources(true))
-                      }
+                      disabled={!["missing", "collected", "downloading"].includes(e.state) || (e.state === "downloading" && !e.download_id)}
+                      onClick={() => {
+                        if (e.state === "collected") play({ ...work, target_season: currentSeason, target_episode: e.number });
+                        else if (e.state === "downloading" && e.download_id) { onClose(); navigate(`/downloads?task=${encodeURIComponent(e.download_id)}`); }
+                        else if (e.state === "missing") { setRequestedEpisode({ season: currentSeason, number: e.number }); setSelectedSource(work.website_bindings?.[String(currentSeason)]); setResources(true); }
+                      }}
                       title={`${e.title || `第 ${e.number} 集`} · ${e.air_date || "播出日期未知"}`}
                     >
                       <span>{String(e.number).padStart(2, "0")}</span>
@@ -464,7 +474,7 @@ export function WorkDetail({
             ) : (
               <Empty
                 title={
-                  work.kind === "movie" ? "电影收录信息" : "暂无分集"
+                  work.kind === "movie" ? "电影收录信息" : "本季暂无分集"
                 }
                 description={
                   work.kind === "movie"
@@ -490,6 +500,7 @@ export function WorkDetail({
                 </tr>
               </thead>
               <tbody>
+                {!seasonFiles.length && <tr><td colSpan={5} className="muted">{work.kind === "tv" && fileScope === "season" ? "本季暂无文件" : "暂无文件"}</td></tr>}
                 {seasonFiles.slice((filePage - 1) * 20, filePage * 20).map((f: Row) => (
                   <tr key={f.id}>
                     <td className="path-cell">{f.path}</td>
@@ -510,6 +521,9 @@ export function WorkDetail({
         )}
         {tab === "metadata" && (
           <div className="metadata-content">
+            <div className="id-pills">
+              {Object.entries(work.external_ids).filter(([key, value]) => !(key === "bangumi" && work.kind === "tv" && work.seasons.some((s: Row) => s.external_ids.bangumi === value))).map(([key, value]) => <Badge key={key}>{key.toUpperCase()}{work.kind === "tv" ? key === "bangumi" ? "（旧条目，待确认季度）" : " 作品" : ""} {String(value)}</Badge>)}
+            </div>
             <div className="section-title"><span>来源：{work.metadata_source?.provider === "tmdb" ? "TMDB" : work.metadata_source?.provider === "bangumi" ? "Bangumi" : "未匹配"}
               {work.metadata_refresh?.updated_at && <small> · {new Date(work.metadata_refresh.updated_at).toLocaleString()}</small>}</span>
               <Button variant="outline" disabled={busy || !work.metadata_source?.provider} onClick={() => run(() => post(`/works/${id}/refresh`), "已开始更新")}>更新</Button></div>
@@ -642,7 +656,7 @@ export function WorkDetail({
       {seasonMatch != null && <MatchDialog files={[]} work={work} seasonOnly={seasonMatch} onClose={() => setSeasonMatch(null)} />}
       {resources && (
         <ResourceBrowser work={{ ...work, metadata_source: { ...work.metadata_source, season: currentSeason } }}
-          initialSource={selectedSource} onClose={() => setResources(false)} onSubmitted={() => setResources(false)} />
+          initialSource={selectedSource} requestedEpisode={requestedEpisode} onClose={() => setResources(false)} onSubmitted={() => setResources(false)} />
       )}{" "}
       {follow && (
         <ResourceBrowser work={{ ...work, metadata_source: { ...work.metadata_source, season: currentSeason } }} initialSource={selectedSource} mode="follow" onClose={() => setFollow(false)} />

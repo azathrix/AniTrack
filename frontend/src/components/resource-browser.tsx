@@ -9,20 +9,21 @@ import { bytes } from "../lib/utils";
 import { SourceSearch } from "./source-search";
 import { Pagination } from "./pagination";
 import { EpisodeOffset } from "./episode-offset";
-import { sameWebsite, websiteSourceLabel, websiteSources } from "../lib/website-sources";
+import { sameWebsite, sourceKey, websiteSourceLabel, websiteSources } from "../lib/website-sources";
+import { useCompletionDraft } from "../lib/completion-draft";
 
 function episodeChoiceKey(entry: Row): string {
   return JSON.stringify([entry.source_id || entry.url, entry.source_episode, entry.title]);
 }
 
-export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mode = "completion", initialSource }: {
+export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mode = "completion", initialSource, requestedEpisode }: {
   work?: Row; onClose?: () => void; onSubmitted?: () => void; inline?: boolean; mode?: "completion" | "follow"; initialSource?: Row;
+  requestedEpisode?: { season: number; number: number };
 }) {
   const [q, setQ] = useState(work?.title || ""), [searchId, setSearchId] = useState(""),
     [picked, setPicked] = useState<Row | null>(null), [roads, setRoads] = useState<Row[]>([]),
     [road, setRoad] = useState(0), [target, setTarget] = useState<Row | null>(work || null),
     [library, setLibrary] = useState(work?.library_id || ""), [season, setSeason] = useState(String(work?.metadata_source?.season ?? 1)),
-    [offset, setOffset] = useState(String(initialSource?.episode_offset ?? 0)), [mappings, setMappings] = useState<Row>(initialSource?.mappings || {}),
     [preview, setPreview] = useState<Row | null>(null), [selected, setSelected] = useState<string[]>([]),
     [refresh, setRefresh] = useState(0), [previewError, setPreviewError] = useState(""),
     [metadataQ, setMetadataQ] = useState(""), [metadataProvider, setMetadataProvider] = useState("bangumi"), [candidates, setCandidates] = useState<Row[]>([]),
@@ -32,7 +33,7 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
   const [episodePage, setEpisodePage] = useState(1);
   const [mappingPending, setMappingPending] = useState(false);
   const [adjusting, setAdjusting] = useState(!initialSource || !work?.confirmed || !(initialSource.library_id || work.library_id));
-  const [label, setLabel] = useState(initialSource?.label || "");
+  const [entryFilter, setEntryFilter] = useState("missing"), [editingEntries, setEditingEntries] = useState(false);
   const [roadsLoading, setRoadsLoading] = useState(false), [roadsError, setRoadsError] = useState("");
   const sourceRequest = useRef(0);
   const sourceAbort = useRef<AbortController | null>(null);
@@ -41,6 +42,13 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     queryFn: ({ signal }) => api<Row>(`/works/${target!.id}?compact=true`, { signal }), enabled: !!target?.id && target.id !== work?.id });
   const targetInfo = target?.id === work?.id ? work : targetDetail.data;
   const savedSources = websiteSources(targetInfo).filter(item => item.season === Number(season));
+  const pickedSource = picked && { ...picked, rule_id: picked.group.rule_id };
+  const savedBinding = savedSources.find(item => sameWebsite(item, pickedSource));
+  const original = savedBinding || (picked?.work_id === target?.id && picked?.season === Number(season) ? picked : null);
+  const draft = useCompletionDraft(pickedSource ? JSON.stringify([target?.id || "", Number(season), sourceKey(pickedSource)]) : "", {
+    episode_offset: original?.episode_offset ?? 0, mappings: original?.mappings || {}, label: original?.label ?? picked?.title?.slice(0, 100) ?? "",
+  });
+  const offset = String(draft.value.episode_offset), mappings = draft.value.mappings, label = draft.value.label;
   const movie = target?.kind === "movie";
   const { data: libraries = [] } = useQuery({ queryKey: ["libraries"], queryFn: ({ signal }) => api<Row[]>("/libraries", { signal }) });
   const { data: works = [] } = useQuery({ queryKey: ["works", "binding"], queryFn: ({ signal }) => api<Row[]>("/works", { signal }) });
@@ -77,9 +85,7 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     const saved = savedSources.find(binding => sameWebsite(binding, { ...item, rule_id: group.rule_id }));
     item = { ...saved, ...item };
     setAdjusting(!target?.confirmed || !item.work_id || !(item.library_id || library));
-    setPicked({ ...item, group }); setRoads([]); setRoad(item.road || 0); setPreview(null); setFollowed(false); setMappings(item.mappings || {});
-    setOffset(String(item.episode_offset ?? 0));
-    setLabel(item.label ?? item.title?.slice(0, 100) ?? "");
+    setPicked({ ...item, group }); setRoads([]); setRoad(item.road || 0); setPreview(null); setFollowed(false); setEditingEntries(false);
     if (item.library_id) setLibrary(item.library_id);
     setMetadataQ(item.title || target?.title || ""); setCandidates([]);
     if (group.kind !== "rss") void loadRoads(group, item);
@@ -97,6 +103,9 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
   const selectionScope = JSON.stringify([target?.id, season, picked?.group.rule_id, picked?.source, road]);
   const canPreview = ready && picked?.group.kind !== "rss";
   const currentPreview = preview?._input === inputKey ? preview : null;
+  const filterEntries = (entries: Row[]) => mode === "completion" && !movie && entryFilter === "missing" ? entries.filter(entry => entry.state === "missing") : entries;
+  const visibleEntries = filterEntries(currentPreview?.entries || []);
+  const currentEpisodePage = Math.min(episodePage, Math.max(1, Math.ceil(visibleEntries.length / 20)));
   const availableIds: string[] = currentPreview?.entries.filter((entry: Row) => entry.state === "missing").map((entry: Row) => entry.id) || [];
   const allSelected = availableIds.length > 0 && selected.length === availableIds.length;
   function selectEntries(ids: string[], entries: Row[] = currentPreview?.entries || []) {
@@ -134,11 +143,18 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
         const sameLine = picked?.source === initialSource?.source && road === (initialSource?.road || 0);
         const previous = selection.current;
         let chosen = requested && sameLine ? result.entries.filter((entry: Row) => entry.state === "missing" && (entry.source_id === requested || entry.url === requested)).map((entry: Row) => entry.id) : movie ? available.slice(0, 1) : available;
+        if (requestedEpisode && target?.id === work?.id) {
+          const matches = result.entries.filter((entry: Row) => entry.state === "missing" && entry.season === requestedEpisode.season && entry.episode === requestedEpisode.number);
+          chosen = matches.length === 1 ? [matches[0].id] : [];
+        }
         if (previous?.scope === selectionScope) {
           chosen = result.entries.filter((entry: Row) => entry.state === "missing" && previous.keys.has(episodeChoiceKey(entry))).map((entry: Row) => entry.id);
         }
         selectEntries(chosen, result.entries);
-        setEpisodePage(page => Math.min(page, Math.max(1, Math.ceil(result.entries.length / 20))));
+        const entries = filterEntries(result.entries);
+        const requestedIndex = entries.findIndex(entry => chosen.includes(entry.id));
+        setEpisodePage(page => requestedEpisode && previous?.scope !== selectionScope && requestedIndex >= 0
+          ? Math.floor(requestedIndex / 20) + 1 : Math.min(page, Math.max(1, Math.ceil(entries.length / 20))));
       }).catch((error) => { if (!controller.signal.aborted) setPreviewError(error.message); });
     }, 250);
     return () => { controller.abort(); clearTimeout(timer); };
@@ -148,7 +164,7 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     const existing = targetInfo?.subscriptions?.find((s: Row) => s.enabled && s.work_id === work_id && s.season === season && sameWebsite(s.binding, binding));
     const result = await run(() => (existing ? put(`/subscriptions/${existing.id}`, { ...existing, work_id, season, binding: { ...existing.binding, ...binding }, library_id }) : post("/subscriptions", { kind: "kazumi", work_id, library_id, season, binding,
       schedule_kind: "daily", timezone: defaults?.timezone || "Asia/Hong_Kong" })), "已追番");
-    if (result) { setFollowed(true); if (mode === "follow") submitted(); }
+    if (result) { draft.markSaved(); setFollowed(true); if (mode === "follow") submitted(); }
   }
   async function bindWork(candidate: Row) {
     const result = await run(() => post("/metadata/import", { provider: candidate.provider || metadataProvider, external_id: candidate.external_id,
@@ -159,14 +175,14 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     <div className="form-grid">
       <Field label="关联作品"><select value={target?.id || ""} onChange={(e) => {
         const selected = works.find((w) => w.id === e.target.value) || null;
-        setTarget(selected); setPreview(null); setMappings({}); setOffset("0"); setFollowed(false);
+        setTarget(selected); setPreview(null); setFollowed(false);
         setLibrary(selected?.library_id || "");
       }}><option value="">新作品 · 在下方匹配</option>{works.map((w) => <option key={w.id} value={w.id}>{w.title}{w.year ? ` (${w.year})` : ""}</option>)}</select></Field>
       <Field label="归档媒体库"><select value={library} onChange={(e) => { setLibrary(e.target.value); setPreview(null); }}>
         <option value="">请选择</option>{libraries.filter((l) => l.kind === (target?.kind || "tv")).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}</select></Field>
       {!movie && <Field label="目标季"><input type="number" min="0" value={season} onChange={(e) => { setSeason(e.target.value); setPreview(null); }} /></Field>}
-      {!movie && picked?.group.kind !== "rss" && <EpisodeOffset value={offset} onPendingChange={setMappingPending} onChange={value => { setOffset(value); setPreview(null); }} />}
-      {picked?.group.kind !== "rss" && <Field label="来源备注"><input maxLength={100} placeholder="例如：上半部、下半部" value={label} onChange={e => { setLabel(e.target.value); setFollowed(false); }} /></Field>}
+      {!movie && picked?.group.kind !== "rss" && <EpisodeOffset value={offset} onPendingChange={setMappingPending} onChange={value => { draft.update({ episode_offset: Number(value) }); setPreview(null); }} />}
+      {picked?.group.kind !== "rss" && <Field label="来源备注"><input maxLength={100} placeholder="例如：上半部、下半部" value={label} onChange={e => { draft.update({ label: e.target.value }); setFollowed(false); }} /></Field>}
     </div>
     {targetDetail.error && target?.id !== work?.id && <ErrorState error={targetDetail.error} retry={() => targetDetail.refetch()} />}
     {!target?.confirmed && <>
@@ -179,11 +195,11 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     </>}
   </section>;
   const footer = picked && picked.group.kind !== "rss" ? <div className="dialog-footer source-import-footer">
-            {!currentSubscription && <Button variant="outline" disabled={busy || mappingPending || !currentPreview} onClick={() => run(() => put(`/works/${target!.id}/website-sources`, input()), "来源已保存")}>保存来源</Button>}
+            {!currentSubscription && <Button variant="outline" disabled={busy || mappingPending || !currentPreview} onClick={async () => { if (await run(() => put(`/works/${target!.id}/website-sources`, input()), "来源已保存")) draft.markSaved(); }}>保存来源</Button>}
             {!movie && !targetInfo?.airing?.[String(season)]?.ended && <Button variant="outline" disabled={busy || mappingPending || !currentPreview || followed || unchangedSubscription} onClick={follow}>{followed || unchangedSubscription ? "已追番" : currentSubscription ? "保存追番设置" : "追番"}</Button>}
             {mode === "completion" && <Button disabled={busy || mappingPending || !currentPreview || !selected.length} onClick={async () => {
               const result = await run(() => post("/completion/submit", { preview_id: currentPreview!.preview_id, selected_ids: selected, label }), "已加入下载");
-              if (result) submitted();
+              if (result) { draft.markSaved(); submitted(); }
             }}>下载所选 {currentPreview ? selected.length : 0} {movie ? "项" : "集"}</Button>}
           </div> : null;
   const content = <>
@@ -216,6 +232,7 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
           <Button variant="outline" size="sm" disabled={mappingPending} aria-expanded={adjusting || !target?.confirmed || !library} onClick={() => setAdjusting(value => !value)}>{adjusting ? "收起设置" : "调整"}</Button>
         </div>
         {(adjusting || !target?.confirmed || !library) && bindingUI}
+        {draft.dirty && <div className="draft-status" role="status"><span>修改已应用，未保存</span><Button size="sm" variant="ghost" disabled={busy} onClick={() => draft.reset()}>撤销修改</Button></div>}
         {picked.group.kind === "rss" ? <>
           <Button disabled={!target?.confirmed || !library} onClick={() => setDownload({ origin: "resource", uri: picked.uri, title: picked.title,
             work_id: target?.id, work_title: target?.title, work_kind: target?.kind, work_confirmed: target?.confirmed, library_id: library,
@@ -235,30 +252,36 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
           {currentPreview && <section className="completion-preview">
             <div className="section-title"><h3>{mode === "follow" ? "剧集" : "选择下载"}</h3>{mode === "completion" && !movie && <CheckBox label="全选缺集" checked={allSelected} indeterminate={selected.length > 0 && !allSelected} disabled={!availableIds.length}
               onChange={() => selectEntries(allSelected ? [] : availableIds)} />}</div>
-            <div className="completion-entries paginated">{currentPreview.entries.slice((episodePage - 1) * 20, episodePage * 20).map((entry: Row) => <div className={`completion-entry${movie ? " movie-entry" : ""}`} key={entry.id}>
+            {!movie && <div className="completion-tools">
+              {mode === "completion" && <div className="tabs compact" aria-label="剧集范围">{[["missing", "仅缺集"], ["all", "全部"]].map(([value, name]) => <button key={value} aria-pressed={entryFilter === value} className={entryFilter === value ? "active" : ""} onClick={() => { setEntryFilter(value); setEpisodePage(1); }}>{name}</button>)}</div>}
+              <Button variant="outline" size="sm" aria-pressed={editingEntries} onClick={() => { setEditingEntries(value => !value); if (!editingEntries) setEntryFilter("all"); }}>{editingEntries ? "完成编辑" : "编辑集号"}</Button>
+            </div>}
+            {requestedEpisode && !selected.length && <p className="muted">未选中第 {requestedEpisode.season} 季第 {requestedEpisode.number} 集，可核对映射或切换来源。</p>}
+            {!visibleEntries.length && <p className="muted">{entryFilter === "missing" ? "本来源暂无可下载缺集" : "暂无剧集"}</p>}
+            <div className="completion-entries paginated">{visibleEntries.slice((currentEpisodePage - 1) * 20, currentEpisodePage * 20).map((entry: Row) => <div className={`completion-entry${movie ? " movie-entry" : ""}${!editingEntries || movie ? " completion-entry-compact" : ""}${mode === "follow" ? " completion-entry-follow" : ""}`} key={entry.id}>
               {mode === "completion" && <input type="checkbox" aria-label={`下载 ${entry.title}`} disabled={entry.state !== "missing"} checked={selected.includes(entry.id)} onChange={(e) => selectEntries(e.target.checked ? movie ? [entry.id] : [...selected, entry.id] : selected.filter((id) => id !== entry.id))} />}
               <div><strong>{entry.title}</strong><small>{entry.reason || (movie ? "" : `第 ${entry.season} 季 · 第 ${entry.episode} 集`)}</small>
                 {mode === "completion" && (() => {
                   const info = quality[`${currentPreview.preview_id}:${entry.id}`];
-                  return <small className="source-quality">
+                  return <details className="entry-quality"><summary>画质 / 大小</summary><small className="source-quality">
                     {info && !info.loading && <span>{info.videos?.length ? info.videos.map((v: Row) => `${v.width}×${v.height}`).join(" / ") : "画质未知"} · {info.size ? bytes(info.size) : "大小未知"}</span>}
-                    <button type="button" className="text-button" disabled={info?.loading} title={info?.warning || "读取媒体信息，不创建下载任务"} onClick={() => inspect(entry)}>{info?.loading ? "检测中…" : info?.warning ? "重试检测" : info ? "重新检测" : "画质 / 大小"}</button>
-                  </small>;
+                    <button type="button" className="text-button" disabled={info?.loading} title={info?.warning || "读取媒体信息，不创建下载任务"} onClick={() => inspect(entry)}>{info?.loading ? "检测中…" : info?.warning ? "重试检测" : info ? "重新检测" : "检测"}</button>
+                  </small></details>;
                 })()}
               </div>
               <Badge state={entry.state}>{entry.state === "missing" ? "可下载" : entry.state === "unmapped" ? "待修正" : undefined}</Badge>
-              {!movie && <input aria-label={`目标集号 ${entry.title}`} data-escape-edit title="输入后按 Enter 或移开焦点应用" type="number" min="0" defaultValue={entry.episode ?? ""} onBlur={(e) => {
+              {!movie && editingEntries && <input key={`${entry.id}:${entry.episode}`} aria-label={`目标集号 ${entry.title}`} data-escape-edit title="输入后按 Enter 或移开焦点应用" type="number" min="0" defaultValue={entry.episode ?? ""} onBlur={(e) => {
                 if (!e.currentTarget.validity.valid || e.currentTarget.value === "") { e.currentTarget.value = String(entry.episode ?? ""); return; }
                 const number = Number(e.currentTarget.value);
                 if (number === entry.episode) return;
                 const key = entry.source_episode == null ? `title:${entry.title}` : String(entry.source_episode);
-                setMappings(values => ({ ...values, [key]: number }));
+                draft.update({ mappings: { ...mappings, [key]: number } });
               }} onKeyDown={e => {
                 if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); e.currentTarget.value = String(entry.episode ?? ""); e.currentTarget.blur(); }
                 if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); }
               }} />}
             </div>)}</div>
-            <Pagination page={episodePage} total={currentPreview.entries.length} onChange={setEpisodePage} />
+            <Pagination page={currentEpisodePage} total={visibleEntries.length} onChange={setEpisodePage} />
           </section>}
 
         </>}

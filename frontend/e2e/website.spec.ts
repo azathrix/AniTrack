@@ -30,7 +30,8 @@ test("全源搜索、网站追番仅追新集、一次补全与内置自动归�
   await expect(dialog.getByText("第2集", { exact: true })).toBeVisible();
   await expect(dialog.getByLabel("下载器", { exact: true })).toHaveCount(0);
   await page.route("**/api/v1/completion/quality", route => route.fulfill({ json: { videos: [{ width: 854, height: 480 }], size: null } }));
-  await dialog.getByRole("button", { name: "画质 / 大小", exact: true }).first().click();
+  await dialog.locator(".entry-quality summary").first().click();
+  await dialog.getByRole("button", { name: "检测", exact: true }).first().click();
   await expect(dialog.getByText("854×480 · 大小未知", { exact: true })).toBeVisible();
   expect((await (await page.request.get("/api/v1/downloads")).json()).filter((t: any) => t.work_id === fixture.work_id)).toHaveLength(0);
   await dialog.getByRole("button", { name: "追番", exact: true }).click();
@@ -39,6 +40,7 @@ test("全源搜索、网站追番仅追新集、一次补全与内置自动归�
   const subscription = subscriptions.find((s: any) => s.work_id === fixture.work_id);
   expect(subscription).toMatchObject({ baseline: 2, kind: "kazumi", downloader_id: null, schedule_kind: "daily" });
   expect((await (await page.request.get("/api/v1/downloads")).json()).filter((t: any) => t.work_id === fixture.work_id)).toHaveLength(0);
+  await dialog.getByRole("button", { name: "全部", exact: true }).click();
   await expect(dialog.getByText("预告或花絮，不自动下载")).toBeVisible();
   await expect(dialog.getByRole("checkbox", { name: "下载 第1集", exact: true })).toBeChecked();
   await expect(dialog.getByRole("checkbox", { name: "下载 第2集", exact: true })).toBeChecked();

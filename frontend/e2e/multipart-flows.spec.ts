@@ -54,6 +54,7 @@ test("补全重试、跨页选集和备注修改不打断集号编辑", async ({
   await expect(pagination).toContainText("2 / 2");
   await expect(dialog.getByRole("button", { name: "下载所选 1 集", exact: true })).toBeVisible();
 
+  await dialog.getByRole("button", { name: "编辑集号", exact: true }).click();
   const number = dialog.getByLabel("目标集号 第1集", { exact: true });
   await number.fill("3");
   await number.pressSequentially("1", { delay: 350 });
@@ -113,10 +114,12 @@ test("同季分部切换来源、保留集数映射并分别管理追番", async
   await download.getByRole("button", { name: "调整", exact: true }).click();
   await expect(download.getByLabel("对应本地集号", { exact: true })).toHaveValue("13");
   await expect(download.getByText("来源第 1 集 → 本地第 13 集", { exact: true })).toBeVisible();
+  await download.getByRole("button", { name: "编辑集号", exact: true }).click();
   await expect(download.getByLabel("目标集号 第01集", { exact: true })).toHaveValue("13");
   await download.getByLabel("已录入来源", { exact: true }).selectOption("0");
   await download.getByRole("button", { name: "调整", exact: true }).click();
   await expect(download.getByLabel("对应本地集号", { exact: true })).toHaveValue("1");
+  await download.getByRole("button", { name: "编辑集号", exact: true }).click();
   await expect(download.getByLabel("目标集号 第01集", { exact: true })).toHaveValue("1");
   await download.getByLabel("来源备注", { exact: true }).fill("上半部 · 简体");
   await download.getByRole("button", { name: "保存来源", exact: true }).click();
@@ -136,6 +139,7 @@ test("同季分部切换来源、保留集数映射并分别管理追番", async
   for (const index of [0, 1]) {
     const follow = page.getByRole("dialog").last();
     await follow.getByLabel("已录入来源", { exact: true }).selectOption(String(index));
+    await follow.getByRole("button", { name: "编辑集号", exact: true }).click();
     await expect(follow.getByLabel("目标集号 第01集", { exact: true })).toHaveValue(index ? "13" : "1");
     await follow.getByRole("button", { name: "追番", exact: true }).click();
     await expect(page.getByRole("dialog")).toHaveCount(1);

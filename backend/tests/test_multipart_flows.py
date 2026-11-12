@@ -321,3 +321,22 @@ def test_playback_uses_confirmed_offsets_and_manual_mappings_without_guessing(cl
         save_website_source(db, WebsiteInput(**{**upper, "season": 2}))
     ambiguous = client.get(endpoint, params={"source": upper["source"], "work_id": data["work_id"]}).json()
     assert all("local_episode" not in entry for entry in ambiguous[0]["episodes"])
+
+
+def test_episode_action_links_only_to_active_task_in_same_season(client, media_fixture):
+    work_id = media_fixture["work_id"]
+    with session() as db:
+        tasks = [DownloadTask(work_id=work_id, season=season, episode=2, state=state,
+            title="第二集", uri="https://example.test/episode", resource_key=f"task-{season}-{state}")
+            for season, state in ((1, "paused"), (1, "cancelled"), (2, "downloading"))]
+        db.add_all(tasks)
+        db.flush()
+        task_id = tasks[0].id
+    work = client.get(f"/api/v1/works/{work_id}").json()
+    episodes = {entry["number"]: entry for entry in work["episodes"]}
+    assert episodes[1]["state"] == "collected" and episodes[1]["download_id"] is None
+    assert episodes[2]["state"] == "downloading" and episodes[2]["download_id"] == task_id
+    with session() as db:
+        db.get(DownloadTask, task_id).state = "archived"
+    episode = client.get(f"/api/v1/works/{work_id}").json()["episodes"][1]
+    assert episode["state"] == "missing" and episode["download_id"] is None

@@ -43,6 +43,7 @@ test("季度上下文、直接编辑备注与收起设置的补全流程", async
   await expect(completion.getByRole("button", { name: "下载所选 2 集", exact: true })).toBeDisabled();
   await expect(completion.getByText("1 → 13　·　2 → 14　·　3 → 15", { exact: true })).toBeVisible();
   await completion.getByRole("button", { name: "应用对应", exact: true }).click();
+  await completion.getByRole("button", { name: "编辑集号", exact: true }).click();
   await expect(completion.getByLabel("目标集号 第1集", { exact: true })).toHaveValue("13");
   await completion.getByRole("button", { name: "收起设置", exact: true }).click();
   await completion.getByRole("checkbox", { name: "下载 第2集", exact: true }).uncheck();
@@ -84,6 +85,11 @@ test("换源按本地集号定位，缺少对应集时等待用户选择", async
   });
   await page.goto(`/watch?work=${work.id}`);
   await page.getByRole("button", { name: "第02集", exact: true }).click();
+  await expect.poll(() => resolved.at(-1)?.episode_url.endsWith("-1-2")).toBe(true);
+  await expect(page.getByRole("button", { name: "下一集", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "上一集", exact: true }).click();
+  await expect.poll(() => resolved.at(-1)?.episode_url.endsWith("-1-1")).toBe(true);
+  await page.getByRole("button", { name: "下一集", exact: true }).click();
   await expect.poll(() => resolved.at(-1)?.episode_url.endsWith("-1-2")).toBe(true);
   await page.getByLabel("已录入来源", { exact: true }).selectOption("1");
   await expect(page.getByRole("button", { name: "第01集", exact: true })).toHaveAttribute("aria-current", "true");

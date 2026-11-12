@@ -82,14 +82,18 @@ def bind_identity(db, work: Work, provider: str, external_id: str):
 
 
 def episode_status(db, work_id: str) -> list[dict]:
-    from .catalog import active_episode, episode_downloading, episode_presence
+    from .catalog import active_episode, episode_presence
     result = []
-    query = select(Episode, episode_presence(), episode_downloading()).where(
+    download_id = select(DownloadTask.id).where(DownloadTask.work_id == Episode.work_id,
+        DownloadTask.season == Episode.season, DownloadTask.episode == Episode.number,
+        DownloadTask.state.not_in(["failed", "cancelled", "archived"])).order_by(
+        DownloadTask.created_at.desc(), DownloadTask.id.desc()).limit(1).correlate(Episode).scalar_subquery()
+    query = select(Episode, episode_presence(), download_id).where(
         Episode.work_id == work_id, active_episode()).order_by(Episode.season, Episode.number)
     for episode, present, active in db.execute(query):
         state = "collected" if present else "downloading" if active else "unknown" if not episode.air_date else "unaired" if episode.air_date > date.today().isoformat() else "missing"
         result.append({"id": episode.id, "season": episode.season, "number": episode.number, "title": episode.title,
-                       "air_date": episode.air_date, "state": state, "external_ids": episode.external_ids,
+                       "air_date": episode.air_date, "state": state, "external_ids": episode.external_ids, "download_id": active,
                        "metadata_pending": bool(episode.source_info.get("provisional"))})
     return result
 

@@ -4,7 +4,7 @@ export function websiteSources(work?: Row | null): Row[] {
   return work?.website_sources || Object.values(work?.website_bindings || {});
 }
 
-function sourceKey(item?: Row | null): string {
+export function sourceKey(item?: Row | null): string {
   const source = item?.source || "";
   try {
     const url = new URL(source), id = url.searchParams.get("ids");

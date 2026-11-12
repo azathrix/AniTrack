@@ -14,6 +14,7 @@ export function usePlaybackNavigation() {
     }
     const season = work.target_season ?? work.group_matches?.find((match: Row) => match.exact && match.work_id === work.work_id)?.season;
     if (work.kind === "tv" && season != null) params.set("season", String(season));
+    if (work.target_episode != null) params.set("episode", String(work.target_episode));
     if (work.title) params.set("title", work.title);
     if (work.kind) params.set("kind", work.kind);
     if (work.poster) params.set("poster", work.poster);
