@@ -1289,7 +1289,7 @@ def submit_completion(data: dict = Body(...)):
         preview = get(db, Job, data["preview_id"])
         if preview.kind != "completion_preview" or datetime.fromisoformat(preview.created_at) < datetime.now().astimezone() - timedelta(hours=24):
             raise ValueError("补全预览不存在或已过期，请重新预览")
-        target = WebsiteInput(**preview.payload)
+        target = WebsiteInput(**{**preview.payload, **({"label": data["label"]} if "label" in data else {})})
         ids = data.get("selected_ids", [])
         if not ids or not set(ids).issubset({e["id"] for e in preview.result["entries"]}):
             raise ValueError("请勾选有效的缺集")

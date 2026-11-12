@@ -29,7 +29,7 @@ export function Dialog({
           className={`dialog ${wide ? "dialog-wide" : ""}`}
           aria-describedby={description ? "dialog-description" : undefined}
           onEscapeKeyDown={(event) => {
-            if (document.activeElement?.closest('[role="menu"]')) event.preventDefault();
+            if (document.activeElement?.closest('[role="menu"], [data-escape-edit]')) event.preventDefault();
           }}
         >
           <header>

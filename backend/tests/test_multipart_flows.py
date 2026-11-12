@@ -258,3 +258,23 @@ def test_source_notes_can_be_saved_without_starting_downloads(client, multipart)
     with session() as db:
         assert website_sources(db, data["work_id"])[0]["label"] == "上半部 · 简体"
         assert not db.scalar(select(DownloadTask)) and not db.scalar(select(Subscription))
+
+
+@pytest.mark.parametrize("label", ["下半部 · 简体", "", "x" * 101, None])
+def test_completion_accepts_updated_note_without_rebuilding_episode_preview(client, multipart, label):
+    data, _ = multipart
+    _, lower = collect_parts(client, data)
+    preview = client.post("/api/v1/completion/preview", json={**lower, "label": "原备注"}).json()
+    response = client.post("/api/v1/completion/submit", json={"preview_id": preview["preview_id"], "selected_ids": ["0"],
+        "label": label, "episode_offset": 99, "season": 9})
+    if label is None or len(label) > 100:
+        assert response.status_code == 400
+        with session() as db:
+            assert not db.scalar(select(DownloadTask))
+        return
+    assert response.status_code == 200, response.text
+    with session() as db:
+        saved = next(item for item in website_sources(db, data["work_id"]) if item["source"] == lower["source"])
+        assert saved["label"] == label and saved["episode_offset"] == 12
+        task = db.scalar(select(DownloadTask).where(DownloadTask.work_id == data["work_id"]))
+        assert (task.season, task.episode) == (1, 13)

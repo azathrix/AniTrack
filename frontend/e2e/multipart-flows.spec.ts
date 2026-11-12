@@ -1,6 +1,84 @@
 import { test, expect } from "@playwright/test";
 import { authenticate } from "./auth";
 
+test("补全重试、跨页选集和备注修改不打断集号编辑", async ({ page }, info) => {
+  await authenticate(page);
+  const scope = `editing-${info.project.name}-${Date.now()}`;
+  const fixture = await (await page.request.post(`/fixtures/website/${scope}`)).json();
+  for (let count = 2; count < 25; count++) await page.request.post(`/fixtures/site-update/${scope}`);
+  const rules = await (await page.request.get("/api/v1/rules")).json();
+  const rule = rules.find((item: any) => item.name === fixture.source);
+  const saved = await page.request.put(`/api/v1/works/${fixture.work_id}/website-sources`, {
+    headers: { "X-Anitrick-Request": "1" }, data: { work_id: fixture.work_id, library_id: fixture.library_id,
+      rule_id: rule.id, source: `http://127.0.0.1:8099/fixtures/site-show/${scope}`, season: 1, road: 8, label: "原备注" },
+  });
+  expect(saved.ok()).toBe(true);
+  let previews = 0;
+  page.on("request", request => { if (request.method() === "POST" && request.url().endsWith("/completion/preview")) previews++; });
+  await page.route("**/api/v1/completion/preview", async route => {
+    const response = await route.fetch(), data = await response.json();
+    // Some sites reuse a playback URL for several episodes; keep their choices distinct.
+    const shared = data.entries.find((entry: any) => entry.title === "第1集").url;
+    for (const entry of data.entries) if (["第1集", "第2集"].includes(entry.title)) entry.url = shared;
+    await route.fulfill({ response, json: data });
+  });
+  await page.route(`**/api/v1/rules/${rule.id}/chapters?*`, route => route.fulfill({ status: 503, json: { detail: "线路暂不可用" } }), { times: 1 });
+  await page.route("**/api/v1/discover?*", route => route.fulfill({ json: [{ external_id: "fixture", work_id: fixture.work_id, title: fixture.title, kind: "tv" }] }));
+  await page.goto("/discover");
+  await page.locator(".work-cover").click();
+  await page.getByRole("dialog").getByRole("button", { name: "补全资源", exact: true }).click();
+  const dialog = page.getByRole("dialog").last();
+  await expect(dialog.getByText("线路暂不可用", { exact: false })).toBeVisible();
+  await dialog.getByRole("button", { name: "重试获取线路", exact: true }).click();
+  await expect(dialog.getByLabel("播放线路", { exact: true }).locator("option:checked")).toHaveText("原线路不存在，请重新选择");
+  await expect(dialog.getByRole("button", { name: "确认", exact: true })).toBeDisabled();
+  await dialog.getByLabel("播放线路", { exact: true }).selectOption("0");
+  await expect(dialog.getByText("已选 25 集", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "下一页", exact: true }).click();
+  const pagination = dialog.getByRole("navigation", { name: "分页", exact: true });
+  await expect(pagination).toContainText("2 / 2");
+  const second = dialog.getByRole("checkbox", { name: "下载 第2集", exact: true });
+  await second.uncheck();
+  const all = dialog.getByRole("checkbox", { name: "全选缺集", exact: true });
+  await expect(all).toHaveJSProperty("indeterminate", true);
+  await all.click();
+  await expect(dialog.getByText("已选 25 集", { exact: true })).toBeVisible();
+  await all.click();
+  await dialog.getByRole("checkbox", { name: "下载 第1集", exact: true }).check();
+  const beforeNote = previews;
+  const note = dialog.getByLabel("来源备注", { exact: true });
+  await note.fill("");
+  await note.pressSequentially("简体版", { delay: 350 });
+  expect(previews).toBe(beforeNote);
+  await expect(pagination).toContainText("2 / 2");
+  await expect(dialog.getByText("已选 1 集", { exact: true })).toBeVisible();
+
+  const number = dialog.getByLabel("目标集号 第1集", { exact: true });
+  await number.fill("3");
+  await number.pressSequentially("1", { delay: 350 });
+  await expect(number).toBeFocused();
+  expect(previews).toBe(beforeNote);
+  await number.press("Enter");
+  await expect.poll(() => previews).toBe(beforeNote + 1);
+  await expect(number).toHaveValue("31");
+  await expect(pagination).toContainText("2 / 2");
+  await expect(dialog.getByText("已选 1 集", { exact: true })).toBeVisible();
+  await expect(second).not.toBeChecked();
+  await number.fill("32");
+  await number.press("Escape");
+  await expect(number).toHaveValue("31");
+  await expect(dialog).toBeVisible();
+  expect(previews).toBe(beforeNote + 1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+  await page.screenshot({ path: `test-results/${info.project.name}-completion-editing.png` });
+  await dialog.getByRole("button", { name: "确认", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const work = await (await page.request.get(`/api/v1/works/${fixture.work_id}`)).json();
+  expect(work.website_sources[0].label).toBe("简体版");
+  const tasks = await (await page.request.get("/api/v1/downloads")).json();
+  expect(tasks.filter((item: any) => item.work_id === fixture.work_id).map((item: any) => item.episode)).toEqual([31]);
+});
+
 test("同季分部切换来源、保留集数映射并分别管理追番", async ({ page }, info) => {
   test.setTimeout(90000);
   await authenticate(page);
