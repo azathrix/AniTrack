@@ -142,7 +142,8 @@ export default function App() {
       null,
     ),
     [mobile, setMobile] = useState(false),
-    [selected, setSelected] = useState("");
+    [selected, setSelected] = useState<{ id: string; season?: number } | null>(null);
+  const openWork = (id: string, season?: number) => setSelected({ id, season });
   const summary = useQuery({
     queryKey: ["summary"],
     queryFn: ({ signal }) => api("/summary", { signal }),
@@ -249,28 +250,28 @@ export default function App() {
           </header>
           <main className="content">
             <Routes>
-              <Route path="/" element={<LibraryPage onOpen={setSelected} />} />
+              <Route path="/" element={<LibraryPage onOpen={openWork} />} />
               <Route
                 path="/discover"
-                element={<DiscoveryPage onOpen={setSelected} />}
+                element={<DiscoveryPage onOpen={openWork} />}
               />
               <Route path="/organize" element={<OrganizePage />} />
-              <Route path="/discover/search" element={<DiscoveryPage onOpen={setSelected} />} />
+              <Route path="/discover/search" element={<DiscoveryPage onOpen={openWork} />} />
               <Route
                 path="/subscriptions"
-                element={<SubscriptionsPage onOpen={setSelected} />}
+                element={<SubscriptionsPage onOpen={openWork} />}
               />
               <Route path="/downloads" element={<DownloadsPage />} />
               <Route path="/history" element={<WatchHistoryPage />} />
               <Route path="/cinema" element={<CinemaRedirect />} />
               <Route path="/upscale" element={<UpscalePage />} />
               <Route path="/settings" element={<SettingsPage />} />
-              <Route path="*" element={<LibraryPage onOpen={setSelected} />} />
+              <Route path="*" element={<LibraryPage onOpen={openWork} />} />
             </Routes>
           </main>
         </div>
         {selected && (
-          <WorkDetail id={selected} onClose={() => setSelected("")} />
+          <WorkDetail key={`${selected.id}:${selected.season ?? ""}`} id={selected.id} initialSeason={selected.season} onClose={() => setSelected(null)} />
         )}{" "}
         </>}
         {createPortal(

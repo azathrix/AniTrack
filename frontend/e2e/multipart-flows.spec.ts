@@ -31,9 +31,9 @@ test("补全重试、跨页选集和备注修改不打断集号编辑", async ({
   await expect(dialog.getByText("线路暂不可用", { exact: false })).toBeVisible();
   await dialog.getByRole("button", { name: "重试获取线路", exact: true }).click();
   await expect(dialog.getByLabel("播放线路", { exact: true }).locator("option:checked")).toHaveText("原线路不存在，请重新选择");
-  await expect(dialog.getByRole("button", { name: "确认", exact: true })).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: /^下载所选 \d+ [集项]$/ })).toBeDisabled();
   await dialog.getByLabel("播放线路", { exact: true }).selectOption("0");
-  await expect(dialog.getByText("已选 25 集", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "下载所选 25 集", exact: true })).toBeVisible();
   await dialog.getByRole("button", { name: "下一页", exact: true }).click();
   const pagination = dialog.getByRole("navigation", { name: "分页", exact: true });
   await expect(pagination).toContainText("2 / 2");
@@ -42,16 +42,17 @@ test("补全重试、跨页选集和备注修改不打断集号编辑", async ({
   const all = dialog.getByRole("checkbox", { name: "全选缺集", exact: true });
   await expect(all).toHaveJSProperty("indeterminate", true);
   await all.click();
-  await expect(dialog.getByText("已选 25 集", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "下载所选 25 集", exact: true })).toBeVisible();
   await all.click();
   await dialog.getByRole("checkbox", { name: "下载 第1集", exact: true }).check();
   const beforeNote = previews;
+  await dialog.getByRole("button", { name: "调整", exact: true }).click();
   const note = dialog.getByLabel("来源备注", { exact: true });
   await note.fill("");
   await note.pressSequentially("简体版", { delay: 350 });
   expect(previews).toBe(beforeNote);
   await expect(pagination).toContainText("2 / 2");
-  await expect(dialog.getByText("已选 1 集", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "下载所选 1 集", exact: true })).toBeVisible();
 
   const number = dialog.getByLabel("目标集号 第1集", { exact: true });
   await number.fill("3");
@@ -62,7 +63,7 @@ test("补全重试、跨页选集和备注修改不打断集号编辑", async ({
   await expect.poll(() => previews).toBe(beforeNote + 1);
   await expect(number).toHaveValue("31");
   await expect(pagination).toContainText("2 / 2");
-  await expect(dialog.getByText("已选 1 集", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "下载所选 1 集", exact: true })).toBeVisible();
   await expect(second).not.toBeChecked();
   await number.fill("32");
   await number.press("Escape");
@@ -70,9 +71,12 @@ test("补全重试、跨页选集和备注修改不打断集号编辑", async ({
   await expect(dialog).toBeVisible();
   expect(previews).toBe(beforeNote + 1);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+  await number.scrollIntoViewIfNeeded();
+  const fieldBounds = await number.boundingBox(), footerBounds = await dialog.locator(".source-import-footer").boundingBox();
+  expect(fieldBounds!.y + fieldBounds!.height).toBeLessThanOrEqual(footerBounds!.y);
   await page.screenshot({ path: `test-results/${info.project.name}-completion-editing.png` });
-  await dialog.getByRole("button", { name: "确认", exact: true }).click();
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await dialog.getByRole("button", { name: /^下载所选 \d+ [集项]$/ }).click();
+  await expect(page.getByRole("dialog", { name: "补全资源", exact: true })).toHaveCount(0);
   const work = await (await page.request.get(`/api/v1/works/${fixture.work_id}`)).json();
   expect(work.website_sources[0].label).toBe("简体版");
   const tasks = await (await page.request.get("/api/v1/downloads")).json();
@@ -105,11 +109,14 @@ test("同季分部切换来源、保留集数映射并分别管理追番", async
   await picker.selectOption("1");
   await page.getByRole("button", { name: "下载", exact: true }).click();
   const download = page.getByRole("dialog").last();
-  await expect(download.getByLabel("集数偏移", { exact: true })).toHaveValue("12");
+  await expect(download.getByLabel("关联作品", { exact: true })).toHaveCount(0);
+  await download.getByRole("button", { name: "调整", exact: true }).click();
+  await expect(download.getByLabel("对应本地集号", { exact: true })).toHaveValue("13");
   await expect(download.getByText("来源第 1 集 → 本地第 13 集", { exact: true })).toBeVisible();
   await expect(download.getByLabel("目标集号 第01集", { exact: true })).toHaveValue("13");
   await download.getByLabel("已录入来源", { exact: true }).selectOption("0");
-  await expect(download.getByLabel("集数偏移", { exact: true })).toHaveValue("0");
+  await download.getByRole("button", { name: "调整", exact: true }).click();
+  await expect(download.getByLabel("对应本地集号", { exact: true })).toHaveValue("1");
   await expect(download.getByLabel("目标集号 第01集", { exact: true })).toHaveValue("1");
   await download.getByLabel("来源备注", { exact: true }).fill("上半部 · 简体");
   await download.getByRole("button", { name: "保存来源", exact: true }).click();
@@ -133,19 +140,21 @@ test("同季分部切换来源、保留集数映射并分别管理追番", async
     await follow.getByRole("button", { name: "追番", exact: true }).click();
     await expect(page.getByRole("dialog")).toHaveCount(1);
     await detail.getByRole("button", { name: "已追番", exact: true }).click();
-    await expect(detail.getByRole("button", { name: "取消追番", exact: true })).toHaveCount(index + 1);
+    await expect(detail.getByRole("button", { name: "追番设置", exact: true })).toHaveCount(index + 1);
     if (index === 0) await detail.locator(".work-source-row").filter({ hasText: "下半部" }).getByRole("button", { name: "追番", exact: true }).click();
   }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
   await page.screenshot({ path: `test-results/${info.project.name}-multipart-follow.png` });
-  await detail.getByRole("button", { name: "取消追番", exact: true }).first().click();
-  await expect(detail.getByRole("button", { name: "取消追番", exact: true })).toHaveCount(1);
+  await detail.locator(".work-source-row").first().getByRole("button", { name: "更多", exact: true }).click();
+  await detail.getByRole("menuitem", { name: "取消追番", exact: true }).click();
+  await expect(detail.getByRole("button", { name: "追番设置", exact: true })).toHaveCount(1);
   const saved = await (await page.request.get(`/api/v1/works/${work.id}`)).json();
   expect(saved.website_sources).toHaveLength(2);
   expect(saved.subscriptions.filter((item: any) => item.enabled)).toHaveLength(1);
   expect(saved.subscriptions.map((item: any) => item.baseline).sort((a: number, b: number) => a - b)).toEqual([2, 14]);
   expect(saved.website_sources[0].label).toBe("上半部 · 简体");
-  await detail.locator(".work-source-row").filter({ hasText: "下半部" }).getByRole("button", { name: "移除来源", exact: true }).click();
+  await detail.locator(".work-source-row").filter({ hasText: "下半部" }).getByRole("button", { name: "更多", exact: true }).click();
+  await detail.getByRole("menuitem", { name: "移除来源", exact: true }).click();
   const remove = page.getByRole("dialog", { name: "移除来源", exact: true });
   await expect(remove.getByText("移除后停止此来源的追番，已下载文件和历史记录保留。")).toBeVisible();
   await remove.getByRole("button", { name: "移除来源", exact: true }).click();
@@ -175,13 +184,13 @@ test("同页多季保持下载目标，跨作品切换不会修改原追番", as
   await page.getByLabel("已录入来源", { exact: true }).selectOption("0");
   await page.getByRole("button", { name: "下载", exact: true }).click();
   const download = page.getByRole("dialog").last();
-  await expect(download.getByLabel("目标季", { exact: true })).toHaveValue("1");
+  await expect(download.getByLabel("当前补全目标", { exact: true })).toContainText("第 1 季");
   await download.getByRole("button", { name: "关闭", exact: true }).click();
   // A page entered without season context must ask for a season instead of picking the last one.
   await page.goto(`/watch?rule=${fixture.rule_id}&source=${encodeURIComponent(source)}&title=${scope}`);
   await page.getByRole("button", { name: "下载", exact: true }).click();
   await page.getByLabel("选择所属季", { exact: true }).selectOption("1");
-  await expect(download.getByLabel("目标季", { exact: true })).toHaveValue("2");
+  await expect(download.getByLabel("当前补全目标", { exact: true })).toContainText("第 2 季");
   await download.getByRole("button", { name: "关闭", exact: true }).click();
 
   const other = await (await page.request.post("/api/v1/metadata/import", { headers,
@@ -197,8 +206,10 @@ test("同页多季保持下载目标，跨作品切换不会修改原追番", as
   await page.locator(".work-cover").click();
   await page.getByRole("dialog", { name: "作品详情", exact: true }).getByRole("button", { name: "补全资源", exact: true }).click();
   const completion = page.getByRole("dialog").last();
+  await completion.getByRole("button", { name: "调整", exact: true }).click();
   await completion.getByLabel("关联作品", { exact: true }).selectOption(other.id);
-  await completion.getByLabel("集数偏移", { exact: true }).fill("7");
+  await completion.getByLabel("对应本地集号", { exact: true }).fill("8");
+  await completion.getByRole("button", { name: "应用对应", exact: true }).click();
   await expect(completion.locator(".form-error")).toContainText("此来源已关联");
   await expect(completion.getByRole("button", { name: "追番", exact: true })).toBeDisabled();
   expect(updates).toHaveLength(0);

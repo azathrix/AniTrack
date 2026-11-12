@@ -65,6 +65,23 @@ def source_bindings(db):
     return {key: binding_result(matches) for key, matches in result.items()}
 
 
+def update_source_label(db, work_id, data):
+    key = source_binding_key(data.model_dump())
+    sources = website_sources(db, work_id)
+    if not any(source_binding_key(item) == key for item in sources):
+        raise ValueError("来源已移除，请刷新后重试")
+    def renamed(item):
+        return {**item, "label": data.label.strip()} if source_binding_key(item) == key else item
+    set_setting(db, "website_sources:" + work_id, {
+        hashlib.sha256(source_binding_key(item).encode()).hexdigest(): renamed(item) for item in sources})
+    legacy_key = "website_bindings:" + work_id
+    set_setting(db, legacy_key, {number: renamed(item) for number, item in get_setting(db, legacy_key).items()})
+    for subscription in db.scalars(select(Subscription).where(Subscription.work_id == work_id,
+            Subscription.kind == "kazumi", Subscription.season == data.season)):
+        if source_key(subscription.binding.get("rule_id"), subscription.binding.get("source", "")) == source_key(data.rule_id, data.source):
+            subscription.binding = {**subscription.binding, "label": data.label.strip()}
+
+
 def binding_result(matches):
     if not matches:
         return None

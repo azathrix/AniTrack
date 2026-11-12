@@ -3608,3 +3608,44 @@ td.file-title small {
   .watch-now .btn { flex: 1; }
   .watch-sidebar .playback-episodes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+
+/* Detail and completion panels keep controls outside their scrolling content. */
+.dialog-panel { display: flex; flex-direction: column; height: min(900px, 90dvh); padding: 0; overflow: hidden; }
+.dialog-panel > header { flex-shrink: 0; padding: 20px 24px; margin: 0; border-bottom: 1px solid var(--border); }
+.dialog-panel > header > div { min-width: 0; }
+.dialog-panel > header p { overflow-wrap: anywhere; }
+.dialog-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 20px 24px; scroll-padding-block: 18px; }
+.dialog-body-flush { display: flex; padding: 0; overflow: hidden; }
+.dialog-panel > .source-import-footer, .resource-browser > .source-import-footer { position: static; flex-shrink: 0; margin: 0; padding: 14px 24px; }
+.dialog-body-flush > .resource-browser { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+.resource-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 20px 24px; scroll-padding-block: 18px; }
+.binding-summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 0; margin-bottom: 8px; }
+.binding-summary > div { min-width: 0; }
+.binding-summary strong, .binding-summary span { display: block; overflow-wrap: anywhere; }
+.binding-summary span { margin-top: 5px; font-size: 12px; color: var(--muted); }
+.binding-summary .btn { flex-shrink: 0; }
+.episode-correspondence { grid-column: 1 / -1; border: 1px solid var(--border); border-radius: 10px; padding: 14px; min-width: 0; }
+.episode-correspondence legend { padding: 0 5px; font-size: 12px; font-weight: 550; }
+.episode-correspondence-fields { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; gap: 10px; align-items: end; }
+.episode-correspondence-fields > span { align-self: center; margin-top: 20px; color: var(--muted); }
+.episode-correspondence .muted, .mapping-examples { display: block; font-size: 12px; line-height: 1.6; margin-top: 12px; color: var(--muted); }
+.mapping-advanced { margin-top: 12px; }
+.mapping-advanced summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.mapping-advanced .field { margin-top: 10px; }
+.detail-season-context { margin: 18px 0; }
+.detail-season-context .tabs { overflow-x: auto; flex-wrap: nowrap; }
+.detail-season-context button { white-space: nowrap; }
+.source-note-editor { display: flex; flex-wrap: wrap; gap: 6px; }
+.source-note-editor input { flex: 1; min-width: 140px; }
+@media (max-width: 640px) {
+  .dialog.dialog-panel { inset: 0; transform: none; width: 100%; height: 100dvh; max-height: 100dvh; border: 0; border-radius: 0; padding: 0; }
+  .dialog-panel > header { padding: max(14px, env(safe-area-inset-top)) 16px 14px; }
+  .dialog-body, .resource-scroll { padding: 16px; }
+  .dialog-body-flush { padding: 0; }
+  .dialog-panel > .source-import-footer, .resource-browser > .source-import-footer { padding: 12px 16px max(12px, env(safe-area-inset-bottom)); }
+  .dialog-panel .btn { min-height: 40px; }
+  .episode-correspondence-fields { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); }
+  .episode-correspondence-fields > .btn { grid-column: 1 / -1; }
+  .work-source-actions .action-menu { flex: 0 0 auto; }
+  body:has(.dialog-panel) .toast { bottom: calc(84px + env(safe-area-inset-bottom)); }
+}

@@ -8,6 +8,9 @@ export function Dialog({
   onClose,
   children,
   wide = false,
+  panel = false,
+  footer,
+  bodyClassName = "",
 }: {
   title: string;
   description?: string;
@@ -15,6 +18,9 @@ export function Dialog({
   onClose: () => void;
   children: ReactNode;
   wide?: boolean;
+  panel?: boolean;
+  footer?: ReactNode;
+  bodyClassName?: string;
 }) {
   return (
     <DialogPrimitive.Root
@@ -26,7 +32,7 @@ export function Dialog({
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="dialog-overlay" />
         <DialogPrimitive.Content
-          className={`dialog ${wide ? "dialog-wide" : ""}`}
+          className={`dialog ${wide ? "dialog-wide" : ""} ${panel ? "dialog-panel" : ""}`}
           aria-describedby={description ? "dialog-description" : undefined}
           onEscapeKeyDown={(event) => {
             if (document.activeElement?.closest('[role="menu"], [data-escape-edit]')) event.preventDefault();
@@ -48,7 +54,8 @@ export function Dialog({
               <X size={20} />
             </DialogPrimitive.Close>
           </header>
-          {children}
+          {panel ? <div className={`dialog-body ${bodyClassName}`}>{children}</div> : children}
+          {footer}
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>

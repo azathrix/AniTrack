@@ -1373,7 +1373,8 @@ export interface paths {
         delete: operations["delete_work_source_api_v1_works__identity__website_sources_delete"];
         options?: never;
         head?: never;
-        patch?: never;
+        /** Rename Work Source */
+        patch: operations["rename_work_source_api_v1_works__identity__website_sources_patch"];
         trace?: never;
     };
     "/api/v1/resources/search/{identity}/retry": {
@@ -2182,6 +2183,17 @@ export interface components {
             source: string;
             /** Season */
             season: number;
+        };
+        /** WebsiteSourceLabelInput */
+        WebsiteSourceLabelInput: {
+            /** Rule Id */
+            rule_id: string;
+            /** Source */
+            source: string;
+            /** Season */
+            season: number;
+            /** Label */
+            label: string;
         };
         /** WorkView */
         WorkView: {
@@ -5177,6 +5189,41 @@ export interface operations {
             };
         };
     };
+    rename_work_source_api_v1_works__identity__website_sources_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                identity: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WebsiteSourceLabelInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     retry_resource_source_api_v1_resources_search__identity__retry_post: {
         parameters: {
             query?: never;
@@ -5582,6 +5629,8 @@ export interface operations {
         parameters: {
             query: {
                 source: string;
+                work_id?: string | null;
+                season?: number | null;
             };
             header?: never;
             path: {

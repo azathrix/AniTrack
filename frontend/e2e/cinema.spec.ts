@@ -33,6 +33,11 @@ test("影视录入、电影下载与剧集选集自动归档", async ({ page }, 
     }
     const dialog = page.getByRole("dialog").last();
     await expect(dialog.getByLabel("入库类型")).toHaveValue(kind);
+    const footer = dialog.locator(":scope > .source-import-footer");
+    await expect(footer).toBeVisible();
+    const footerBefore = await footer.boundingBox();
+    await dialog.locator(".dialog-body").evaluate(element => { element.scrollTop = element.scrollHeight; });
+    expect((await footer.boundingBox())?.y).toBe(footerBefore?.y);
     await dialog.getByLabel("媒体库", { exact: true }).selectOption(fixture.libraries[kind]);
     if (kind === "tv") await dialog.getByLabel("目标季").fill("2");
     else await expect(dialog.getByLabel("目标季")).toHaveCount(0);
@@ -66,6 +71,7 @@ test("影视录入、电影下载与剧集选集自动归档", async ({ page }, 
       await page.getByRole("button", { name: "下载", exact: true }).click();
     }
     const download = page.getByRole("dialog").last();
+    await download.getByRole("button", { name: "调整", exact: true }).click();
     await expect(download.getByLabel("关联作品")).toHaveValue(work.id);
     if (kind === "movie") {
       await expect(download.getByLabel("下载 正片", { exact: true })).toBeChecked();
@@ -78,7 +84,7 @@ test("影视录入、电影下载与剧集选集自动归档", async ({ page }, 
       await expect(download.getByLabel("下载 第01集", { exact: true })).toBeChecked();
     }
     await page.screenshot({ path: `test-results/${info.project.name}-${kind}-download.png`, fullPage: true });
-    await download.getByRole("button", { name: "确认", exact: true }).click();
+    await download.getByRole("button", { name: /^下载所选 \d+ [集项]$/ }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect.poll(async () => (await (await page.request.get("/api/v1/downloads")).json()).find((t: any) => t.work_id === work.id)?.state, { timeout: 30000 }).toBe("archived");
     const stored = await (await page.request.get(`/api/v1/works/${work.id}`)).json();

@@ -6,6 +6,7 @@ import { Dialog } from "./ui/dialog";
 import { ErrorState, Field, Loading, Poster, useAction } from "./shared";
 import { ResourceBrowser } from "./resource-browser";
 import { Pagination } from "./pagination";
+import { EpisodeOffset } from "./episode-offset";
 import { sameWebsite, sourceBindingUrl, websiteSourceLabel, websiteSources } from "../lib/website-sources";
 
 export function SourceImport({ source, intent = "collect", onClose, onCollected }: {
@@ -17,6 +18,7 @@ export function SourceImport({ source, intent = "collect", onClose, onCollected 
   const [candidate, setCandidate] = useState<Row | null>(source.metadata_identity || null), [downloadWork, setDownloadWork] = useState<Row | null>(null);
   const [episodeOffset, setEpisodeOffset] = useState("");
   const [sourceOffset, setSourceOffset] = useState("");
+  const [mappingPending, setMappingPending] = useState(false);
   const [newConfirmed, setNewConfirmed] = useState(false);
   const [chosenBinding, setChosenBinding] = useState<Row | null>(null);
   const [candidatePage, setCandidatePage] = useState(1);
@@ -61,12 +63,14 @@ export function SourceImport({ source, intent = "collect", onClose, onCollected 
     if (download) setDownloadWork(result);
     else { onClose(); onCollected?.(result); }
   }
-  const ready = !!(selectedLibrary && (selectedWork?.confirmed || candidate) && (kind === "movie" || season !== "") && !matching && !candidateError && (workId || !candidate?.group_matches?.length || newConfirmed));
+  const ready = !mappingPending && !!(selectedLibrary && (selectedWork?.confirmed || candidate) && (kind === "movie" || season !== "") && !matching && !candidateError && (workId || !candidate?.group_matches?.length || newConfirmed));
   const target = downloadWork || bound.data;
   const targetSeason = chosenBinding?.target_season ?? source.target_season ?? binding.data?.target_season ?? Number(season);
   const saved = websiteSources(target).find(item => item.season === targetSeason && sameWebsite(item, source)) || chosenBinding?.binding || binding.data?.binding;
   const initialSource = saved ? { ...source, ...saved, road: source.road ?? saved.road } : source;
-  return <Dialog title={source.title || "录入"} open onClose={onClose} wide>
+  const showImport = !target && !binding.isLoading && !(boundId && bound.isLoading) && !binding.error && !bound.error && (!binding.data?.ambiguous || chosenBinding);
+  const footer = showImport ? <div className="dialog-footer source-import-footer"><Button variant="outline" disabled={busy || !ready} onClick={() => collect(false)}>{collecting === "collect" ? "正在录入…" : "录入"}</Button><Button disabled={busy || !ready} onClick={() => collect(true)}>{collecting === "download" ? "正在录入…" : intent === "download" ? "下一步" : "下载"}</Button></div> : undefined;
+  return <Dialog title={source.title || "录入"} open onClose={onClose} wide panel footer={footer} bodyClassName={target ? "dialog-body-flush" : ""}>
     {binding.isLoading || (boundId && bound.isLoading) ? <Loading /> : binding.error || bound.error ? <ErrorState error={binding.error || bound.error} retry={() => { binding.refetch(); bound.refetch(); }} /> : binding.data?.ambiguous && !chosenBinding ?
       <Field label="选择所属季"><select value="" onChange={e => setChosenBinding(binding.data!.bindings[Number(e.target.value)])}>
         <option value="" disabled>请选择</option>{binding.data.bindings.map((item: Row, index: number) => <option key={index} value={index}>{item.work_title} · {websiteSourceLabel(item.binding)}</option>)}
@@ -86,7 +90,7 @@ export function SourceImport({ source, intent = "collect", onClose, onCollected 
         }}><option value="" disabled>请选择</option><option value="new">新作品</option>{works.data?.filter(w => w.kind === kind && w.confirmed).map(w => <option key={w.id} value={w.id}>{w.title}{w.year ? ` (${w.year})` : ""}</option>)}</select></Field>
         {kind === "tv" && <Field label="目标季"><input type="number" min="0" max="999" value={season} onChange={e => setSeason(e.target.value)} /></Field>}
         {kind === "tv" && provider === "bangumi" && <Field label="元数据集数偏移"><input type="number" min="-9999" max="9999" placeholder="0" value={episodeOffset} onChange={e => setEpisodeOffset(e.target.value)} /></Field>}
-        {kind === "tv" && <Field label="资源集数偏移"><input type="number" min="-9999" max="9999" placeholder={provider === "bangumi" ? episodeOffset || "0" : "0"} value={sourceOffset} onChange={e => setSourceOffset(e.target.value)} /></Field>}
+        {kind === "tv" && <EpisodeOffset onPendingChange={setMappingPending} label="资源集数对应" value={sourceOffset || (provider === "bangumi" ? episodeOffset || "0" : "0")} onChange={setSourceOffset} />}
       </div>
       {candidate?.group_matches?.filter((m: Row) => m.candidate).map((m: Row) => <p className="muted" key={m.work_id}>可能对应《{m.title}》：{m.reason}，请确认关联作品。</p>)}
       {(libraries.error || works.error) && <ErrorState error={libraries.error || works.error} retry={() => { libraries.refetch(); works.refetch(); }} />}
@@ -103,7 +107,6 @@ export function SourceImport({ source, intent = "collect", onClose, onCollected 
         }}><Poster title={item.title} url={item.poster} /><strong>{item.title}{item.year ? ` (${item.year})` : ""}</strong></button>)}</div>
         <Pagination page={candidatePage} total={candidates.length} size={6} onChange={setCandidatePage} />
       </section>}
-      <div className="dialog-footer source-import-footer"><Button variant="outline" disabled={busy || !ready} onClick={() => collect(false)}>{collecting === "collect" ? "正在录入…" : "录入"}</Button><Button disabled={busy || !ready} onClick={() => collect(true)}>{collecting === "download" ? "正在录入…" : intent === "download" ? "下一步" : "下载"}</Button></div>
     </>}
   </Dialog>;
 }

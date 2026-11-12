@@ -12,6 +12,8 @@ export function usePlaybackNavigation() {
         params.set("context", `anitrick:watch:tmdb:${work.kind}:${work.external_id}`);
       } else params.set("subject", work.external_id);
     }
+    const season = work.target_season ?? work.group_matches?.find((match: Row) => match.exact && match.work_id === work.work_id)?.season;
+    if (work.kind === "tv" && season != null) params.set("season", String(season));
     if (work.title) params.set("title", work.title);
     if (work.kind) params.set("kind", work.kind);
     if (work.poster) params.set("poster", work.poster);

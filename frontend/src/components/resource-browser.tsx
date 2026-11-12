@@ -8,7 +8,8 @@ import { DownloadForm } from "./dialogs";
 import { bytes } from "../lib/utils";
 import { SourceSearch } from "./source-search";
 import { Pagination } from "./pagination";
-import { episodeMappingHint, sameWebsite, websiteSourceLabel, websiteSources } from "../lib/website-sources";
+import { EpisodeOffset } from "./episode-offset";
+import { sameWebsite, websiteSourceLabel, websiteSources } from "../lib/website-sources";
 
 function episodeChoiceKey(entry: Row): string {
   return JSON.stringify([entry.source_id || entry.url, entry.source_episode, entry.title]);
@@ -29,6 +30,8 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     [quality, setQuality] = useState<Record<string, Row>>({}),
     { run, busy } = useAction();
   const [episodePage, setEpisodePage] = useState(1);
+  const [mappingPending, setMappingPending] = useState(false);
+  const [adjusting, setAdjusting] = useState(!initialSource || !work?.confirmed || !(initialSource.library_id || work.library_id));
   const [label, setLabel] = useState(initialSource?.label || "");
   const [roadsLoading, setRoadsLoading] = useState(false), [roadsError, setRoadsError] = useState("");
   const sourceRequest = useRef(0);
@@ -73,6 +76,7 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
     sourceRequest.current++; sourceAbort.current?.abort(); setRoadsLoading(false); setRoadsError("");
     const saved = savedSources.find(binding => sameWebsite(binding, { ...item, rule_id: group.rule_id }));
     item = { ...saved, ...item };
+    setAdjusting(!target?.confirmed || !item.work_id || !(item.library_id || library));
     setPicked({ ...item, group }); setRoads([]); setRoad(item.road || 0); setPreview(null); setFollowed(false); setMappings(item.mappings || {});
     setOffset(String(item.episode_offset ?? 0));
     setLabel(item.label ?? item.title?.slice(0, 100) ?? "");
@@ -161,7 +165,7 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
       <Field label="归档媒体库"><select value={library} onChange={(e) => { setLibrary(e.target.value); setPreview(null); }}>
         <option value="">请选择</option>{libraries.filter((l) => l.kind === (target?.kind || "tv")).map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}</select></Field>
       {!movie && <Field label="目标季"><input type="number" min="0" value={season} onChange={(e) => { setSeason(e.target.value); setPreview(null); }} /></Field>}
-      {!movie && picked?.group.kind !== "rss" && <Field label="集数偏移" hint={episodeMappingHint(Number(offset))}><input title="例如来源第 1 集对应本地第 13 集，填写 12" type="number" value={offset} onChange={(e) => { setOffset(e.target.value); setPreview(null); }} /></Field>}
+      {!movie && picked?.group.kind !== "rss" && <EpisodeOffset value={offset} onPendingChange={setMappingPending} onChange={value => { setOffset(value); setPreview(null); }} />}
       {picked?.group.kind !== "rss" && <Field label="来源备注"><input maxLength={100} placeholder="例如：上半部、下半部" value={label} onChange={e => { setLabel(e.target.value); setFollowed(false); }} /></Field>}
     </div>
     {targetDetail.error && target?.id !== work?.id && <ErrorState error={targetDetail.error} retry={() => targetDetail.refetch()} />}
@@ -174,6 +178,14 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
         <Poster url={c.poster} title={c.title} /><strong>{c.title} {c.year ? `(${c.year})` : ""}</strong></button>)}</div>
     </>}
   </section>;
+  const footer = picked && picked.group.kind !== "rss" ? <div className="dialog-footer source-import-footer">
+            {!currentSubscription && <Button variant="outline" disabled={busy || mappingPending || !currentPreview} onClick={() => run(() => put(`/works/${target!.id}/website-sources`, input()), "来源已保存")}>保存来源</Button>}
+            {!movie && !targetInfo?.airing?.[String(season)]?.ended && <Button variant="outline" disabled={busy || mappingPending || !currentPreview || followed || unchangedSubscription} onClick={follow}>{followed || unchangedSubscription ? "已追番" : currentSubscription ? "保存追番设置" : "追番"}</Button>}
+            {mode === "completion" && <Button disabled={busy || mappingPending || !currentPreview || !selected.length} onClick={async () => {
+              const result = await run(() => post("/completion/submit", { preview_id: currentPreview!.preview_id, selected_ids: selected, label }), "已加入下载");
+              if (result) submitted();
+            }}>下载所选 {currentPreview ? selected.length : 0} {movie ? "项" : "集"}</Button>}
+          </div> : null;
   const content = <>
     {!!savedSources.length && <Field label="已录入来源"><select value={savedSources.findIndex(item => sameWebsite(item, { ...picked, rule_id: picked?.group.rule_id }))} onChange={e => {
       const item = savedSources[Number(e.target.value)];
@@ -197,9 +209,13 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
       description={searchId ? "请在设置中添加来源。" : ""} icon="search" />}
     </>}
       {picked && <>
-        <Button variant="ghost" onClick={() => { sourceRequest.current++; sourceAbort.current?.abort(); setRoadsLoading(false); setPicked(null); }}>← 返回搜索结果</Button>
+        <Button variant="ghost" onClick={() => { sourceRequest.current++; sourceAbort.current?.abort(); setRoadsLoading(false); setPicked(null); }}>{searchId ? "← 返回搜索结果" : "查找其他来源"}</Button>
         <p className="muted">{picked.group.name}</p>
-        {bindingUI}
+        <div className="binding-summary" aria-label="当前补全目标"><div><strong>{target?.title || "请选择作品"}</strong>
+          <span>{[movie ? "电影" : Number(season) === 0 ? "特别篇" : `第 ${season} 季`, libraries.find(item => item.id === library)?.name].filter(Boolean).join(" · ")}</span></div>
+          <Button variant="outline" size="sm" disabled={mappingPending} aria-expanded={adjusting || !target?.confirmed || !library} onClick={() => setAdjusting(value => !value)}>{adjusting ? "收起设置" : "调整"}</Button>
+        </div>
+        {(adjusting || !target?.confirmed || !library) && bindingUI}
         {picked.group.kind === "rss" ? <>
           <Button disabled={!target?.confirmed || !library} onClick={() => setDownload({ origin: "resource", uri: picked.uri, title: picked.title,
             work_id: target?.id, work_title: target?.title, work_kind: target?.kind, work_confirmed: target?.confirmed, library_id: library,
@@ -244,19 +260,14 @@ export function ResourceBrowser({ work, onClose, onSubmitted, inline = false, mo
             </div>)}</div>
             <Pagination page={episodePage} total={currentPreview.entries.length} onChange={setEpisodePage} />
           </section>}
-          <div className="dialog-footer source-import-footer">{mode === "completion" && <span className="muted">已选 {currentPreview ? selected.length : 0} {movie ? "项" : "集"}</span>}
-            {!currentSubscription && <Button variant="outline" disabled={busy || !currentPreview} onClick={() => run(() => put(`/works/${target!.id}/website-sources`, input()), "来源已保存")}>保存来源</Button>}
-            {!movie && !targetInfo?.airing?.[String(season)]?.ended && <Button variant="outline" disabled={busy || !currentPreview || followed || unchangedSubscription} onClick={follow}>{followed || unchangedSubscription ? "已追番" : currentSubscription ? "保存追番设置" : "追番"}</Button>}
-            {mode === "completion" && <Button disabled={busy || !currentPreview || !selected.length} onClick={async () => {
-              const result = await run(() => post("/completion/submit", { preview_id: currentPreview!.preview_id, selected_ids: selected, label }), "已加入下载");
-              if (result) submitted();
-            }}>确认</Button>}
-          </div>
+
         </>}
       </>}
     {download && <DownloadForm initial={download} onClose={() => setDownload(null)} onSubmitted={submitted} />}
   </>;
-  return inline ? <div className="resource-browser">{content}</div> : <Dialog title={picked?.title || (mode === "follow" ? "追番" : "补全资源")} open onClose={onClose || (() => {})} wide>{content}</Dialog>;
+  const description = [target?.title, !movie ? Number(season) === 0 ? "特别篇" : `第 ${season} 季` : ""].filter(Boolean).join(" · ");
+  return inline ? <div className="resource-browser"><div className="resource-scroll">{content}</div>{footer}</div>
+    : <Dialog title={mode === "follow" ? "追番" : "补全资源"} description={description} open onClose={onClose || (() => {})} wide panel footer={footer}>{content}</Dialog>;
 }
 
 export function WebsiteSubscriptionForm({ item, onClose }: { item: Row; onClose: () => void }) {

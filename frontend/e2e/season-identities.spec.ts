@@ -14,7 +14,7 @@ test("续季关联已有作品，各季 ID 独立显示且重复录入复用作�
   });
   await page.goto("/discover");
   const card = page.locator(".work-card").filter({ hasText: candidate.title });
-  await expect(card.getByText("作品已录入", { exact: true })).toBeVisible();
+  await expect(card.getByText("同作品已录入 · 待关联", { exact: true })).toBeVisible();
   await card.locator(".poster-actions-wrap").hover();
   await card.getByRole("button", { name: "关联已有作品", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "匹配", exact: true });

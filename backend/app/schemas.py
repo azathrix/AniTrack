@@ -78,6 +78,10 @@ class WebsiteSourceDeleteInput(BaseModel):
     season: int = Field(ge=0)
 
 
+class WebsiteSourceLabelInput(WebsiteSourceDeleteInput):
+    label: str = Field(max_length=100)
+
+
 class SourceCollectInput(BaseModel):
     rule_id: str
     source: str = Field(min_length=1, max_length=4096)

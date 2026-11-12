@@ -288,9 +288,11 @@ import { WorkUpscale } from "../components/upscale";
 
 export function WorkDetail({
   id,
+  initialSeason,
   onClose,
 }: {
   id: string;
+  initialSeason?: number;
   onClose: () => void;
 }) {
   const play = usePlaybackNavigation();
@@ -301,12 +303,13 @@ export function WorkDetail({
     }),
     work = query.data;
   const [tab, setTab] = useState("episodes"),
-    [season, setSeason] = useState<number | null>(null),
+    [season, setSeason] = useState<number | null>(initialSeason ?? null),
     [match, setMatch] = useState(false),
     [seasonMatch, setSeasonMatch] = useState<number | null>(null),
     [upscale, setUpscale] = useState(false),
     [organize, setOrganize] = useState(false),
     [filePage, setFilePage] = useState(1),
+    [fileScope, setFileScope] = useState("season"),
     [episodePage, setEpisodePage] = useState(1),
     [resources, setResources] = useState(false),
     [selectedSource, setSelectedSource] = useState<Row | undefined>(),
@@ -318,7 +321,7 @@ export function WorkDetail({
     { run, busy } = useAction();
   if (!work)
     return (
-      <Dialog title="作品详情" open onClose={onClose} wide>
+      <Dialog title="作品详情" open onClose={onClose} wide panel>
         {query.error ? <ErrorState error={query.error} /> : <Loading />}
       </Dialog>
     );
@@ -327,6 +330,7 @@ export function WorkDetail({
     ].sort((a, b) => a - b),
     currentSeason = season ?? seasons.find((s) => s > 0) ?? 1;
   const seasonEpisodes = work.episodes.filter((e: Row) => e.season === currentSeason);
+  const seasonFiles = work.kind === "movie" || fileScope === "all" ? work.files : work.files.filter((file: Row) => file.season === currentSeason);
   const currentSeasonInfo = work.seasons.find((s: Row) => s.number === currentSeason);
   const seasonParts = (number: number): Row[] => {
     const source = work.season_sources?.[String(number)];
@@ -349,7 +353,7 @@ export function WorkDetail({
   }
   return (
     <>
-      <Dialog title="作品详情" open onClose={onClose} wide>
+      <Dialog title="作品详情" open onClose={onClose} wide panel>
         <div className="work-detail-head">
           <Poster url={work.poster} title={work.title} />
           <div>
@@ -371,7 +375,7 @@ export function WorkDetail({
               ))}
             </div>
             <div className="detail-actions">
-              <Button variant="outline" onClick={() => play(work)}><Play size={16} />播放</Button>
+              <Button variant="outline" onClick={() => play({ ...work, target_season: currentSeason })}><Play size={16} />播放</Button>
               <Button onClick={() => { setSelectedSource(work.website_bindings?.[String(currentSeason)]); setResources(true); }}>
                 <ArrowDownToLine size={16} />
                 补全资源
@@ -413,8 +417,11 @@ export function WorkDetail({
           </button>
           <button className={tab === "follow" ? "active" : ""} onClick={() => setTab("follow")}>来源管理</button>
         </div>
+        {work.kind === "tv" && <div className="detail-season-context"><div className="tabs compact" role="group" aria-label="季度">
+          {seasons.map(number => <button key={number} className={currentSeason === number ? "active" : ""} aria-pressed={currentSeason === number}
+            onClick={() => { setSeason(number); setEpisodePage(1); setFilePage(1); setFileScope("season"); setSelectedSource(undefined); }}>{number === 0 ? "特别篇" : `第 ${number} 季`}</button>)}
+        </div></div>}
         {tab === "follow" && <>
-          {seasons.length > 1 && <div className="tabs compact">{seasons.map(number => <button key={number} className={currentSeason === number ? "active" : ""} onClick={() => setSeason(number)}>{number === 0 ? "特别篇" : `第 ${number} 季`}</button>)}</div>}
           <WorkSources work={work} season={currentSeason} onSettings={setFollowSettings} onChoose={(source, mode) => {
             setSelectedSource(source); if (mode === "follow") setFollow(true); else setResources(true);
           }} />
@@ -422,17 +429,6 @@ export function WorkDetail({
         {tab === "episodes" && (
           <>
             <div className="episode-toolbar">
-              <div className="tabs compact">
-                {seasons.map((s) => (
-                  <button
-                    key={s}
-                    className={currentSeason === s ? "active" : ""}
-                    onClick={() => { setSeason(s); setEpisodePage(1); }}
-                  >
-                    {s === 0 ? "特别篇" : `第 ${s} 季`}
-                  </button>
-                ))}
-              </div>
               <div className="legend">
                 <span className="collected">已收录</span>
                 <span className="missing">缺失</span>
@@ -454,7 +450,7 @@ export function WorkDetail({
                       key={e.id}
                       className={`episode episode-${e.state}`}
                       onClick={() =>
-                        e.state === "missing" && setResources(true)
+                        e.state === "missing" && (setSelectedSource(work.website_bindings?.[String(currentSeason)]), setResources(true))
                       }
                       title={`${e.title || `第 ${e.number} 集`} · ${e.air_date || "播出日期未知"}`}
                     >
@@ -482,6 +478,7 @@ export function WorkDetail({
         {tab === "episodes" && <Pagination page={currentEpisodePage} total={seasonEpisodes.length} size={40} onChange={setEpisodePage} />}
         {tab === "files" && (
           <div className="table-wrap">
+            {work.kind === "tv" && <Field label="文件范围"><select value={fileScope} onChange={e => { setFileScope(e.target.value); setFilePage(1); }}><option value="season">本季文件</option><option value="all">整部作品（含未分季文件）</option></select></Field>}
             <table>
               <thead>
                 <tr>
@@ -493,7 +490,7 @@ export function WorkDetail({
                 </tr>
               </thead>
               <tbody>
-                {work.files.slice((filePage - 1) * 20, filePage * 20).map((f: Row) => (
+                {seasonFiles.slice((filePage - 1) * 20, filePage * 20).map((f: Row) => (
                   <tr key={f.id}>
                     <td className="path-cell">{f.path}</td>
                     <td>
@@ -508,7 +505,7 @@ export function WorkDetail({
                 ))}
               </tbody>
             </table>
-            <Pagination page={filePage} total={work.files.length} onChange={setFilePage} />
+            <Pagination page={filePage} total={seasonFiles.length} onChange={setFilePage} />
           </div>
         )}
         {tab === "metadata" && (
@@ -645,7 +642,7 @@ export function WorkDetail({
       {seasonMatch != null && <MatchDialog files={[]} work={work} seasonOnly={seasonMatch} onClose={() => setSeasonMatch(null)} />}
       {resources && (
         <ResourceBrowser work={{ ...work, metadata_source: { ...work.metadata_source, season: currentSeason } }}
-          initialSource={selectedSource} onClose={() => setResources(false)} onSubmitted={onClose} />
+          initialSource={selectedSource} onClose={() => setResources(false)} onSubmitted={() => setResources(false)} />
       )}{" "}
       {follow && (
         <ResourceBrowser work={{ ...work, metadata_source: { ...work.metadata_source, season: currentSeason } }} initialSource={selectedSource} mode="follow" onClose={() => setFollow(false)} />
@@ -714,7 +711,7 @@ export function WorkDetail({
   );
 }
 
-export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
+export function DiscoveryPage({ onOpen }: { onOpen: (id: string, season?: number) => void }) {
   const play = usePlaybackNavigation();
   const client = useQueryClient();
   const location = useLocation(), navigate = useNavigate(), searchPage = location.pathname === "/discover/search";
@@ -883,7 +880,7 @@ export function DiscoveryPage({ onOpen }: { onOpen: (id: string) => void }) {
       ) : (
         <div className="poster-grid discovery-grid">
           {discoveries.map((item: Row) => (
-            <DiscoveryCard key={item.external_id} item={item} onPlay={() => play(item)} onOpen={() => item.work_id ? onOpen(item.work_id) : item.group_matches?.length ? setImportCandidate(item) : setSelected(item)} />
+            <DiscoveryCard key={item.external_id} item={item} onPlay={() => play(item)} onOpen={() => item.work_id ? onOpen(item.work_id, item.group_matches?.find((match: Row) => match.exact && match.work_id === item.work_id)?.season ?? undefined) : item.group_matches?.length ? setImportCandidate(item) : setSelected(item)} />
           ))}
         </div>
       )}

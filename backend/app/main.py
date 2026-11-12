@@ -40,7 +40,7 @@ from .resources import resource_provider, validate_rule
 from .review import count_pending, file_views
 from .rule_catalog import get_catalog, install_document, install_from_catalog, read_json, rule_url
 from .rss import router as rss_router
-from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, LibraryInput, LoginInput, OrganizationCleanupInput, SourceCollectInput, SubscriptionInput, WebsiteInput, WebsiteSourceDeleteInput, WorkView, WorksPage
+from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, LibraryInput, LoginInput, OrganizationCleanupInput, SourceCollectInput, SubscriptionInput, WebsiteInput, WebsiteSourceDeleteInput, WebsiteSourceLabelInput, WorkView, WorksPage
 from .security import decrypt, encrypt, hasher, new_session, require_admin
 from .subscriptions import preview_subscription
 from .transfers import assert_download_idle, enqueue_download
@@ -1216,6 +1216,15 @@ def save_work_source(identity: str, data: WebsiteInput):
     return {"ok": True}
 
 
+@router.patch("/works/{identity}/website-sources")
+def rename_work_source(identity: str, data: WebsiteSourceLabelInput):
+    from .source_library import update_source_label
+    with session(immediate=True) as db:
+        get(db, Work, identity)
+        update_source_label(db, identity, data)
+    return {"ok": True}
+
+
 @router.delete("/works/{identity}/website-sources")
 def delete_work_source(identity: str, data: WebsiteSourceDeleteInput):
     from .source_library import remove_website_source
@@ -1389,12 +1398,17 @@ async def search_rule(identity: str, q: str):
 
 
 @router.get("/rules/{identity}/chapters")
-async def rule_chapters(identity: str, source: str):
+async def rule_chapters(identity: str, source: str, work_id: str | None = None, season: int | None = Query(default=None, ge=0)):
     with session() as db:
         rule = get(db, Rule, identity)
     if not rule.enabled:
         raise ValueError("来源已停用")
-    return await resource_provider(rule.document).chapters(source)
+    roads = await resource_provider(rule.document).chapters(source)
+    if work_id:
+        from .websites import playback_chapters
+        with session() as db:
+            return playback_chapters(db, work_id, identity, source, season, roads)
+    return roads
 
 
 @router.post("/rules/{identity}/resolve")

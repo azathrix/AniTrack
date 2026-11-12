@@ -49,21 +49,30 @@ def mapping_source(data):
     return f"kazumi:{data.rule_id}:{hashlib.sha256(data.source.encode()).hexdigest()[:16]}:{data.season}"
 
 
+def episode_mapping(db, data):
+    mapping = {m.source_episode: (m.season, m.episode) for m in db.scalars(select(EpisodeMapping).where(
+        EpisodeMapping.work_id == data.work_id, EpisodeMapping.source == "kazumi:" + data.rule_id,
+        EpisodeMapping.season == data.season))}
+    mapping.update({m.source_episode: (m.season, m.episode) for m in db.scalars(select(EpisodeMapping).where(
+        EpisodeMapping.work_id == data.work_id, EpisodeMapping.source == mapping_source(data)))})
+    return mapping
+
+
 async def website_snapshot(data: WebsiteInput):
     with session() as db:
         work, _, rule = validate_target(db, data)
-        mapping = {m.source_episode: (m.season, m.episode) for m in db.scalars(select(EpisodeMapping).where(
-            EpisodeMapping.work_id == work.id, EpisodeMapping.source == "kazumi:" + rule.id,
-            EpisodeMapping.season == data.season))}
-        mapping.update({m.source_episode: (m.season, m.episode) for m in db.scalars(select(EpisodeMapping).where(
-            EpisodeMapping.work_id == work.id, EpisodeMapping.source == mapping_source(data)))})
+        mapping = episode_mapping(db, data)
     roads = await resource_provider(rule.document).chapters(data.source)
     if data.road >= len(roads):
         raise ValueError("原播放线路不存在，请重新绑定")
     road = roads[data.road]
     if data.road_name and data.road_name != road["name"]:
         raise ValueError("播放线路已变化，请重新绑定")
-    if work.kind == "movie":
+    return map_website_road(work.kind, data, road, mapping)
+
+
+def map_website_road(kind, data, road, mapping):
+    if kind == "movie":
         entries = [{"id": str(index), "title": entry["title"], "url": entry["url"],
             "source_id": entry.get("id", ""), "source_episode": None, "season": None, "episode": None,
             "state": "unmapped" if re.search(r"预告|預告|花絮|先导|先導|trailer|teaser|\bPV\b|\bCM\b", entry["title"], re.I) else "missing",
@@ -108,6 +117,21 @@ async def website_snapshot(data: WebsiteInput):
         # a follower with this snapshot must not silently use a zero baseline.
         return {"road_name": road["name"], "entries": entries, "unconfirmed": True}
     return {"road_name": road["name"], "entries": entries}
+
+
+def playback_chapters(db, work_id, rule_id, source, season, roads):
+    from .source_library import source_binding
+    bound = source_binding(db, rule_id, source, work_id, season)
+    work = db.get(Work, work_id)
+    if not work or work.kind != "tv" or not bound or bound["ambiguous"]:
+        return roads
+    data = WebsiteInput(**bound["binding"])
+    mapping = episode_mapping(db, data)
+    # Playback and downloads must use the same confirmed numbering rules.
+    return [{**road, "episodes": [{**original,
+        **({"local_season": entry["season"], "local_episode": entry["episode"]} if entry["state"] == "missing" else {})}
+        for original, entry in zip(road["episodes"], map_website_road(work.kind, data, road, mapping)["entries"])]}
+        for road in roads]
 
 
 def availability(db, data, entries, *, recover=False):

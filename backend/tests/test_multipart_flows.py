@@ -278,3 +278,46 @@ def test_completion_accepts_updated_note_without_rebuilding_episode_preview(clie
         assert saved["label"] == label and saved["episode_offset"] == 12
         task = db.scalar(select(DownloadTask).where(DownloadTask.work_id == data["work_id"]))
         assert (task.season, task.episode) == (1, 13)
+
+
+def test_source_label_edit_works_offline_and_preserves_default_and_following(client, multipart, monkeypatch):
+    data, _ = multipart
+    upper, lower = collect_parts(client, data)
+    subscription = client.post("/api/v1/subscriptions", json=follow_payload(upper)).json()
+    # Keep the lower part as the default; renaming must not change that selection.
+    with session() as db:
+        save_website_source(db, WebsiteInput(**lower))
+        db.get(Rule, data["rule_id"]).enabled = False
+    chapters = AsyncMock(side_effect=AssertionError("Renaming must not contact the source"))
+    monkeypatch.setattr("app.vod.MacCMSProvider.chapters", chapters)
+    payload = {key: upper[key] for key in ("rule_id", "source", "season")}
+    response = client.patch(f"/api/v1/works/{data['work_id']}/website-sources", json={**payload, "label": "  上半部 · 简体  "})
+    assert response.status_code == 200, response.text
+    with session() as db:
+        from app.db import get_setting
+        assert get_setting(db, "website_bindings:" + data["work_id"])["1"]["source"] == lower["source"]
+        assert website_sources(db, data["work_id"])[0]["label"] == "上半部 · 简体"
+        followed = db.get(Subscription, subscription["id"])
+        assert followed.binding["label"] == "上半部 · 简体"
+        assert followed.baseline == subscription["baseline"] and followed.next_check == subscription["next_check"]
+        assert followed.enabled and not db.scalar(select(DownloadTask))
+    assert client.patch(f"/api/v1/works/{data['work_id']}/website-sources", json={**payload, "season": 9, "label": "不存在"}).status_code == 400
+    chapters.assert_not_called()
+
+
+def test_playback_uses_confirmed_offsets_and_manual_mappings_without_guessing(client, multipart):
+    data, counts = multipart
+    upper, lower = collect_parts(client, data)
+    counts.update(upper=2, lower=2)
+    with session() as db:
+        save_website_source(db, WebsiteInput(**{**lower, "mappings": {"1": 24}}))
+    endpoint = f"/api/v1/rules/{data['rule_id']}/chapters"
+    params = {"source": lower["source"] + "&ac=detail", "work_id": data["work_id"], "season": 1}
+    chapters = client.get(endpoint, params=params).json()
+    assert [(entry["local_season"], entry["local_episode"]) for entry in chapters[0]["episodes"]] == [(1, 24), (1, 14)]
+    for unconfirmed in ({"source": lower["source"]}, {**params, "season": 2}, {**params, "work_id": "unknown"}):
+        assert all("local_episode" not in entry for entry in client.get(endpoint, params=unconfirmed).json()[0]["episodes"])
+    with session() as db:
+        save_website_source(db, WebsiteInput(**{**upper, "season": 2}))
+    ambiguous = client.get(endpoint, params={"source": upper["source"], "work_id": data["work_id"]}).json()
+    assert all("local_episode" not in entry for entry in ambiguous[0]["episodes"])

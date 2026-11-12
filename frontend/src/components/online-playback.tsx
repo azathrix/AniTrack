@@ -26,7 +26,10 @@ export default function PlaybackPage() {
   if (progress.isLoading) return <main className="watch-page"><Loading /></main>;
   const initialSource = params.get("rule") && params.get("source") ? { mode: "website", source: { rule_id: params.get("rule"), source: params.get("source"), rule_name: params.get("source_name") || "", title, poster: params.get("poster") || "", kind: params.get("kind") || "" } } : undefined;
   const saved = progress.data?.progress;
-  return <WatchScreen key={storageKey} work={{ id: workId, title, subject: params.get("subject") || "", tmdb, poster: saved?.selection?.poster || params.get("poster") || "", kind: saved?.selection?.kind || params.get("kind") || "" }} storageKey={storageKey} savedSelection={saved?.selection || initialSource} generation={progress.data?.generation || 0} localFallback={!!progress.error} onBack={back} />;
+  const requestedSeason = /^\d+$/.test(params.get("season") || "") ? Number(params.get("season")) : undefined;
+  const savedSelection = requestedSeason != null && saved?.selection?.season !== requestedSeason
+    ? { ...initialSource, season: requestedSeason } : saved?.selection || initialSource;
+  return <WatchScreen key={storageKey} work={{ id: workId, title, target_season: requestedSeason, subject: params.get("subject") || "", tmdb, poster: saved?.selection?.poster || params.get("poster") || "", kind: saved?.selection?.kind || params.get("kind") || "" }} storageKey={storageKey} savedSelection={savedSelection} generation={progress.data?.generation || 0} localFallback={!!progress.error} onBack={back} />;
 }
 
 function WatchScreen({ work, storageKey, savedSelection, generation, localFallback, onBack }: { work: Row; storageKey: string; savedSelection?: Row; generation: number; localFallback: boolean; onBack: () => void }) {
@@ -46,6 +49,8 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
   const workId = work.id || binding.data?.work_id || "";
   const detail = useQuery({ queryKey: ["work", workId], queryFn: ({ signal }) => api<Row>(`/works/${workId}?compact=true`, { signal }), enabled: !!workId });
   const [episodeKey, setEpisodeKey] = useState(resume.episodeKey || ""), [page, setPage] = useState(resume.page || 1);
+  const [pendingEpisode, setPendingEpisode] = useState<{ season: number; number: number } | null>(null);
+  const [needsChoice, setNeedsChoice] = useState(resume.awaiting_episode ? "请选择剧集" : "");
   const [playing, setPlaying] = useState<Row | null>(null), [error, setError] = useState(""), [resolving, setResolving] = useState(false), [retry, setRetry] = useState(0);
   const title = detail.data?.title || work.title || "播放";
   const files: Row[] = (detail.data?.files || []).filter((f: Row) => f.state !== "missing").sort((a: Row, b: Row) => (a.season ?? 1) - (b.season ?? 1) || (a.episode ?? 0) - (b.episode ?? 0));
@@ -59,8 +64,8 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
   }, [title]);
   useEffect(() => {
     if (initialized || (workId && !detail.data)) return;
-    const local = (detail.data?.files || []).filter((f: Row) => f.state !== "missing");
-    const saved = savedSources[0];
+    const local = (detail.data?.files || []).filter((f: Row) => f.state !== "missing" && (work.target_season == null || f.season === work.target_season));
+    const saved = work.target_season == null ? savedSources[0] : savedSources.find(item => item.season === work.target_season);
     if (resume.mode === "website" && resume.source?.rule_id && resume.source?.source) setMode("website");
     else if (local.length) {
       const previous = local.find((f: Row) => f.id === resume.episodeKey);
@@ -70,15 +75,24 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
     else { setMode("website"); setSearching(true); }
     setInitialized(true);
   }, [initialized, workId, detail.data, resume]);
-  const roads = useQuery({ queryKey: ["playback-roads", source?.rule_id, source?.source],
-    queryFn: ({ signal }) => api<Row[]>(`/rules/${source!.rule_id}/chapters?source=${encodeURIComponent(source!.source)}`, { signal }), enabled: !!source && mode === "website" });
+  const roads = useQuery({ queryKey: ["playback-roads", source?.rule_id, source?.source, workId, sourceSeason],
+    queryFn: ({ signal }) => api<Row[]>(`/rules/${source!.rule_id}/chapters?${new URLSearchParams({ source: source!.source, ...(workId ? { work_id: workId } : {}), ...(sourceSeason != null ? { season: String(sourceSeason) } : {}) })}`, { signal }), enabled: !!source && mode === "website" });
   const episodes: Row[] = mode === "local" ? files.filter(f => (f.season ?? 1) === season).map(f => ({ ...f, title: f.episode != null ? `第 ${f.episode}${f.episode_end ? `–${f.episode_end}` : ""} 集` : f.path.split(/[\\/]/).pop() })) : roads.data?.[road]?.episodes || [];
   const episode = Math.max(0, episodes.findIndex(item => (item.id || item.url) === episodeKey));
-  const selected = episodes[episode], currentPage = Math.min(page, Math.max(1, Math.ceil(episodes.length / 20)));
+  const selected = pendingEpisode || needsChoice ? undefined : episodes[episode], currentPage = Math.min(page, Math.max(1, Math.ceil(episodes.length / 20)));
+  useEffect(() => {
+    if (!pendingEpisode || mode !== "website" || !roads.data) return;
+    const matches = episodes.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.local_season === pendingEpisode.season && entry.local_episode === pendingEpisode.number);
+    if (matches.length === 1) {
+      const { entry, index } = matches[0];
+      setEpisodeKey(entry.id || entry.url); setPage(Math.floor(index / 20) + 1); setNeedsChoice("");
+    } else setNeedsChoice(`无法定位第 ${pendingEpisode.season} 季第 ${pendingEpisode.number} 集，请选择剧集`);
+    setPendingEpisode(null);
+  }, [pendingEpisode, mode, roads.data, episodes]);
   useEffect(() => {
     if (!initialized) return;
-    try { localStorage.setItem(storageKey, JSON.stringify({ mode, source, season, road, episodeKey: selected?.id || selected?.url || episodeKey, page })); } catch { /* Server progress remains available. */ }
-  }, [initialized, storageKey, mode, source, season, road, episodeKey, page, selected?.id, selected?.url]);
+    try { localStorage.setItem(storageKey, JSON.stringify({ mode, source, season, road, episodeKey: selected?.id || selected?.url || episodeKey, page, awaiting_episode: !!needsChoice || !!pendingEpisode })); } catch { /* Server progress remains available. */ }
+  }, [initialized, storageKey, mode, source, season, road, episodeKey, page, selected?.id, selected?.url, needsChoice, pendingEpisode]);
   const selection = !initialized || searching || !selected ? "" : JSON.stringify(mode === "local" ? { file: selected.id } : {
     rule_id: source!.rule_id, source: source!.source, road, road_name: roads.data?.[road]?.name, episode, episode_url: selected.url, episode_id: selected.id || "",
   });
@@ -103,9 +117,16 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
     }
     return () => { active = false; window.removeEventListener("pagehide", release); release(); };
   }, [selection, retry]);
-  function resetEpisode() { setEpisodeKey(""); setPage(1); }
-  function choose(index: number) { setEpisodeKey(episodes[index].id || episodes[index].url); setPage(Math.floor(index / 20) + 1); }
-  function pick(next: Row) { setSource(next); setMode("website"); setRoad(next.road || 0); setSeason(next.season ?? next.target_season ?? 1); resetEpisode(); setSearching(false); }
+  function resetEpisode() { setEpisodeKey(""); setPage(1); setPendingEpisode(null); setNeedsChoice(""); }
+  function choose(index: number) { setEpisodeKey(episodes[index].id || episodes[index].url); setPage(Math.floor(index / 20) + 1); setPendingEpisode(null); setNeedsChoice(""); }
+  function preserveEpisode() {
+    const number = mode === "local" ? selected?.episode : selected?.local_episode;
+    const localSeason = mode === "local" ? selected?.season : selected?.local_season;
+    if (number != null && localSeason != null) setPendingEpisode({ season: localSeason, number });
+    else if (!pendingEpisode && selected) setNeedsChoice("无法确认对应集数，请选择剧集");
+    setEpisodeKey(""); setPage(1);
+  }
+  function pick(next: Row) { preserveEpisode(); setSource(next); setMode("website"); setRoad(next.road || 0); setSeason(next.season ?? next.target_season ?? season); setSearching(false); }
   return <main className="watch-page">
     <header className="watch-header">
       <Button variant="ghost" onClick={onBack}><ArrowLeft size={19} />返回</Button>
@@ -123,7 +144,7 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
         </div>
         {error && <div className="playback-error" role="alert"><span>{error}</span><Button variant="outline" size="sm" onClick={() => setRetry(value => value + 1)}>重试</Button></div>}
         <div className="watch-now"><div><h2>{selected?.title || "播放"}</h2>{mode === "website" && source?.rule_name && <span>{source.rule_name}</span>}</div>
-          <div className="toolbar-actions"><Button variant="outline" disabled={!episode} onClick={() => choose(episode - 1)}><ChevronLeft size={16} />上一集</Button><Button variant="outline" disabled={episode + 1 >= episodes.length} onClick={() => choose(episode + 1)}>下一集<ChevronRight size={16} /></Button></div>
+          <div className="toolbar-actions"><Button variant="outline" disabled={!selected || !episode} onClick={() => choose(episode - 1)}><ChevronLeft size={16} />上一集</Button><Button variant="outline" disabled={!selected || episode + 1 >= episodes.length} onClick={() => choose(episode + 1)}>下一集<ChevronRight size={16} /></Button></div>
         </div>
       </section>
       <aside className="watch-sidebar" aria-label="选集">
@@ -131,12 +152,13 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
           {files.length > 0 && <button className={mode === "local" ? "active" : ""} onClick={() => { setMode("local"); resetEpisode(); }}>本地</button>}
           <button className={mode === "website" ? "active" : ""} onClick={() => { setMode("website"); setSearching(!source); resetEpisode(); }}>在线播放</button>
         </div><Button size="sm" variant="ghost" onClick={() => setSearching(true)}><RefreshCw size={14} />换源</Button></div>
-        {mode === "local" ? <Field label="季"><select value={season} onChange={e => { setSeason(Number(e.target.value)); resetEpisode(); }}>{seasons.map(s => <option key={s} value={s}>{s === 0 ? "特别篇" : `第 ${s} 季`}</option>)}</select></Field> : <Field label="线路"><select value={road} onChange={e => { setRoad(Number(e.target.value)); resetEpisode(); }}>{roads.data?.map((r, i) => <option key={i} value={i}>{r.name}</option>)}</select></Field>}
+        {mode === "local" ? <Field label="季"><select value={season} onChange={e => { setSeason(Number(e.target.value)); resetEpisode(); }}>{seasons.map(s => <option key={s} value={s}>{s === 0 ? "特别篇" : `第 ${s} 季`}</option>)}</select></Field> : <Field label="线路"><select value={road} onChange={e => { preserveEpisode(); setRoad(Number(e.target.value)); }}>{roads.data?.map((r, i) => <option key={i} value={i}>{r.name}</option>)}</select></Field>}
         {mode === "website" && savedSources.length > 1 && <Field label="已录入来源"><select value={savedSources.findIndex(item => item.season === season && sameWebsite(item, source))} onChange={e => {
           const item = savedSources[Number(e.target.value)]; if (item) pick(item);
         }}><option value={-1} disabled>请选择</option>{savedSources.map((item, index) => <option key={index} value={index}>{websiteSourceLabel(item)}</option>)}</select></Field>}
+        {needsChoice && <p className="form-error" role="status">{needsChoice}</p>}
         <div className="watch-episode-heading"><h2>剧集</h2><span>{episodes.length}</span></div>
-        {mode === "website" && roads.isLoading ? <Loading /> : roads.error && mode === "website" ? <ErrorState error={roads.error} retry={() => roads.refetch()} /> : !episodes.length ? <Empty title="暂无剧集" description="" /> : <div className="playback-episodes">{episodes.slice((currentPage - 1) * 20, currentPage * 20).map((item, index) => <button key={item.id || item.url || index} title={item.title} aria-current={episode === (currentPage - 1) * 20 + index ? "true" : undefined} className={episode === (currentPage - 1) * 20 + index ? "active" : ""} onClick={() => choose((currentPage - 1) * 20 + index)}>{item.title}</button>)}</div>}
+        {mode === "website" && roads.isLoading ? <Loading /> : roads.error && mode === "website" ? <ErrorState error={roads.error} retry={() => roads.refetch()} /> : !episodes.length ? <Empty title="暂无剧集" description="" /> : <div className="playback-episodes">{episodes.slice((currentPage - 1) * 20, currentPage * 20).map((item, index) => <button key={item.id || item.url || index} title={item.title} aria-current={selected && episode === (currentPage - 1) * 20 + index ? "true" : undefined} className={selected && episode === (currentPage - 1) * 20 + index ? "active" : ""} onClick={() => choose((currentPage - 1) * 20 + index)}>{item.title}</button>)}</div>}
         <Pagination page={currentPage} total={episodes.length} onChange={setPage} />
       </aside>
     </div>}

@@ -24,7 +24,7 @@ test("全源搜索、网站追番仅追新集、一次补全与内置自动归�
   await expect(page.getByRole("dialog")).toHaveCount(dialogCount);
   const dialog = page.getByRole("dialog").last();
   await expect(dialog.getByLabel("关联作品", { exact: true })).toHaveValue(fixture.work_id);
-  await expect(dialog.getByLabel("集数偏移", { exact: true })).toBeVisible();
+  await expect(dialog.getByLabel("对应本地集号", { exact: true })).toBeVisible();
   await expect(dialog.locator("summary").filter({ hasText: "集数映射" })).toHaveCount(0);
   await expect(dialog.getByText("内置视频下载", { exact: false })).toHaveCount(0);
   await expect(dialog.getByText("第2集", { exact: true })).toBeVisible();
@@ -45,12 +45,13 @@ test("全源搜索、网站追番仅追新集、一次补全与内置自动归�
   await expect(dialog.getByRole("button", { name: /下载选中的|重新预览映射/ })).toHaveCount(0);
   await page.screenshot({ path: `test-results/${info.project.name}-website-completion.png`, fullPage: true });
   await page.route("**/api/v1/completion/submit", (route) => route.fulfill({ status: 503, json: { detail: "测试提交失败，请重试" } }), { times: 1 });
-  await dialog.getByRole("button", { name: "确认", exact: true }).click();
+  await dialog.getByRole("button", { name: /^下载所选 \d+ [集项]$/ }).click();
   await expect(page.getByText("测试提交失败，请重试", { exact: true })).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(dialogCount);
   await expect(dialog.getByRole("checkbox", { name: "下载 第1集", exact: true })).toBeChecked();
-  await dialog.getByRole("button", { name: "确认", exact: true }).click();
-  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await dialog.getByRole("button", { name: /^下载所选 \d+ [集项]$/ }).click();
+  await expect(page.getByRole("dialog", { name: "补全资源", exact: true })).toHaveCount(0);
+  await page.getByRole("dialog").getByRole("button", { name: "关闭", exact: true }).click();
   await expect.poll(async () => {
     const tasks = await (await page.request.get("/api/v1/downloads")).json();
     return tasks.filter((t: any) => t.work_id === fixture.work_id && t.state === "archived").length;
