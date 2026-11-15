@@ -70,11 +70,13 @@ sudo sh scripts/deploy-nas.sh --uid 1026 --gid 100
 
 重新运行 Windows 上传脚本，然后在 NAS 重跑 `sudo sh scripts/deploy-nas.sh`。不传参数时沿用 `.env.nas` 的路径、端口、UID/GID 和解析密钥。构建或目录检查失败不会替换正在运行的服务。
 
-### 构建误加载旧 Vue 配置
+### 构建误加载旧前端文件
 
 如果日志出现 `failed to load config from /build/vite.config.js` 和缺少 `@vitejs/plugin-vue`，检查部署目录是否残留旧的 `frontend/vite.config.js`。本项目使用 React，正式配置为 `frontend/vite.config.ts`；Vite 自动发现配置时会优先选择 `.js`。
 
-重新上传最新源码后重跑部署脚本即可。当前构建和开发命令都显式指定 `.ts` 配置，Docker 也只复制受维护的配置入口，旧 `.js` 文件不会再被加载，无需安装 Vue 插件或清理数据库、媒体及 Docker 缓存。
+如果出现 `Rollup failed to resolve import "axios" from "/build/src/api.js"`，则是源码目录中的旧 JavaScript 文件覆盖了当前的 `src/api.ts`。当前 API 使用原生 `fetch`，无需安装 `axios`。
+
+重新上传最新源码（包含根目录 `.dockerignore`）后重跑部署脚本即可。构建和开发命令显式指定 `.ts` 配置，源码解析优先使用 TypeScript；Docker 只复制受维护的配置入口，并排除 `frontend/src` 中残留的 `.js`、`.jsx`、`.mjs` 文件。无需安装 Vue 插件或清理数据库、媒体及 Docker 缓存。
 
 ### 构建耗时与缓存
 

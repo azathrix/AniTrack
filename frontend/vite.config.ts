@@ -4,5 +4,7 @@ import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // NAS uploads can leave emitted JavaScript beside the maintained TypeScript sources.
+  resolve: { extensions: ['.mts', '.ts', '.tsx', '.mjs', '.js', '.jsx', '.json'] },
   server: { proxy: { '/api': 'http://127.0.0.1:8080' } },
 })

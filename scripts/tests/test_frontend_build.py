@@ -1,4 +1,4 @@
-"""Build the real frontend with a conflicting legacy Vite configuration."""
+"""Build the real frontend with stale configuration and emitted JavaScript files."""
 import json
 import os
 import shutil
@@ -10,7 +10,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_build_ignores_legacy_vue_config(tmp_path):
+@pytest.mark.parametrize("legacy", ["config", "api", "generated_sources"])
+def test_build_ignores_legacy_frontend_files(tmp_path, legacy):
     node = shutil.which("node")
     dependencies = ROOT / "frontend/node_modules"
     if not node or not (dependencies / "vite").is_dir():
@@ -26,6 +27,14 @@ def test_build_ignores_legacy_vue_config(tmp_path):
     # NAS uploads preserve old files. Vite's automatic discovery prefers .js over .ts.
     (project / "vite.config.js").write_text("import vue from '@vitejs/plugin-vue';\n"
         "throw new Error('Legacy Vue configuration must not be loaded');\n", encoding="utf-8")
+    if legacy == "api":
+        (project / "src/api.js").write_text("import axios from 'axios';\n"
+            "throw new Error('Legacy API must not be loaded');\n", encoding="utf-8")
+    elif legacy == "generated_sources":
+        sources = [*project.glob("src/**/*.ts"), *project.glob("src/**/*.tsx")]
+        for source in sources:
+            for extension in (".js", ".jsx", ".mjs"):
+                source.with_suffix(extension).write_text("import 'anitrick-legacy-source-must-not-load';\n", encoding="utf-8")
     # Run the declared lifecycle script with installed tools, without reinstalling shared dependencies.
     script = json.loads((project / "package.json").read_text(encoding="utf-8"))["scripts"]["build"]
     env = {**os.environ, "PATH": str(dependencies / ".bin") + os.pathsep + os.environ["PATH"]}

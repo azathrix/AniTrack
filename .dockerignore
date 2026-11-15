@@ -19,3 +19,7 @@ Anitrick-Upscaler.exe
 **/build
 **/.ruff_cache
 **/*.tsbuildinfo
+# Frontend sources are TS/TSX; exclude JavaScript left behind by older NAS uploads.
+frontend/src/**/*.js
+frontend/src/**/*.jsx
+frontend/src/**/*.mjs
