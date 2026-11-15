@@ -3,7 +3,11 @@ WORKDIR /build
 RUN corepack enable && corepack prepare pnpm@11.25.0 --activate
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
-COPY frontend/ ./
+# Copy maintained entry points explicitly; NAS uploads may leave legacy configs behind.
+COPY frontend/index.html frontend/tsconfig.json frontend/vite.config.ts frontend/playwright.config.ts ./
+COPY frontend/src/ ./src/
+COPY frontend/public/ ./public/
+COPY frontend/e2e/ ./e2e/
 RUN pnpm build
 
 FROM python:3.12-slim-bookworm

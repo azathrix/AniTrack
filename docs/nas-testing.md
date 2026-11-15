@@ -70,6 +70,12 @@ sudo sh scripts/deploy-nas.sh --uid 1026 --gid 100
 
 重新运行 Windows 上传脚本，然后在 NAS 重跑 `sudo sh scripts/deploy-nas.sh`。不传参数时沿用 `.env.nas` 的路径、端口、UID/GID 和解析密钥。构建或目录检查失败不会替换正在运行的服务。
 
+### 构建误加载旧 Vue 配置
+
+如果日志出现 `failed to load config from /build/vite.config.js` 和缺少 `@vitejs/plugin-vue`，检查部署目录是否残留旧的 `frontend/vite.config.js`。本项目使用 React，正式配置为 `frontend/vite.config.ts`；Vite 自动发现配置时会优先选择 `.js`。
+
+重新上传最新源码后重跑部署脚本即可。当前构建和开发命令都显式指定 `.ts` 配置，Docker 也只复制受维护的配置入口，旧 `.js` 文件不会再被加载，无需安装 Vue 插件或清理数据库、媒体及 Docker 缓存。
+
 ### 构建耗时与缓存
 
 首次构建需要下载 FFmpeg 系统依赖和 Chromium，耗时受 NAS 网络、CPU 和磁盘影响。只要日志仍在下载、解包，就先让当前构建完成；不必为更新构建文件中断它。
