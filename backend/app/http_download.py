@@ -2,6 +2,7 @@
 import re
 import shutil
 
+from .download_retry import IncompleteDownload
 from .network import client, http_url
 
 
@@ -59,7 +60,7 @@ async def fetch_video(uri, headers, path, checkpoint, save, progress):
                         received = max(received, position)
                         progress(received, total, transferred, "校验已有数据" if position < offset else "下载中")
                 if position < offset or (total and total != position):
-                    raise ValueError("下载内容不完整，请重试")
+                    raise IncompleteDownload("下载内容不完整，请重试")
             finally:
                 # File close/flush precedes the persistent checkpoint, including cancellation.
                 progress(path.stat().st_size if path.exists() else 0, total, transferred, "下载中", force=True)

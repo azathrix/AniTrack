@@ -481,6 +481,9 @@ export function DownloadsPage() {
                   {item.eta > 0 && item.eta < 8640000 && (
                     <span>约 {Math.ceil(item.eta / 60)} 分钟</span>
                   )}
+                  {item.state === "downloading" && item.details?.retry_wait && (
+                    <span role="status">{item.details.phase}</span>
+                  )}
                 </div>
                 <div className="progress-track">
                   <i
@@ -493,7 +496,7 @@ export function DownloadsPage() {
               </div>
               <div className="download-numbers">
                 <strong>
-                  {(item.details?.builtin || ["http", "ffmpeg"].includes(item.details?.engine)) && !item.details?.total_bytes && item.progress < 1 ? (item.state === "queued" ? "排队中" : item.state === "failed" ? "失败" : item.state === "cancelled" ? "已取消" : item.details?.phase || "准备中") : <>{Math.round((item.progress || 0) * 100)}<small>%</small></>}
+                  {(item.details?.builtin || ["http", "ffmpeg"].includes(item.details?.engine)) && !item.details?.total_bytes && item.progress < 1 ? (item.state === "queued" ? "排队中" : item.state === "failed" ? "失败" : item.state === "cancelled" ? "已取消" : item.details?.retry_wait ? "重连中" : item.details?.phase || "准备中") : <>{Math.round((item.progress || 0) * 100)}<small>%</small></>}
                 </strong>
                 <span>{item.details?.received_bytes ? `已下载 ${bytes(item.details.received_bytes)}` : `${bytes(item.speed || 0)}/s`}</span>
               </div>

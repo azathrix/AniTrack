@@ -5,10 +5,12 @@ import time
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
+import httpx
 from sqlalchemy import select
 
 from .db import get_setting, session, set_setting
 from .download_control import builtin, controlled, stop_state, stopped
+from .download_retry import IncompleteDownload, RETRY_DELAYS, retry_delay, wait_to_retry
 from .downloaders import adapter
 from .media import VIDEO_EXTENSIONS, episode_status, parse_name, probe
 from .models import DownloadTask, Downloader, EpisodeMapping, Job, Library, MediaFile, OrganizationPlan, Rule, Work, uid
@@ -146,8 +148,42 @@ async def dispatch_download(task_id, report):
     if stop_state(task_id):
         return stopped(task_id)
     if internal:
-        return await controlled(task_id, lambda: _dispatch_download(task_id, report, internal=True))
+        return await controlled(task_id, lambda: _download_with_retries(task_id, report))
     return await _dispatch_download(task_id, report)
+
+
+async def _download_with_retries(task_id, report):
+    try:
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            if stop_state(task_id):
+                return stopped(task_id)
+            with session() as db:
+                task = db.get(DownloadTask, task_id)
+                task.details = {**task.details, "retry_wait": False}
+            try:
+                # Resolve page URLs again, then reuse verified bytes / completed HLS fragments.
+                return await _dispatch_download(task_id, report, internal=True)
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError,
+                    httpx.HTTPStatusError, IncompleteDownload) as exc:
+                with session(immediate=True) as db:
+                    task = db.get(DownloadTask, task_id)
+                    if task.state in {"pausing", "paused", "cancelled"}:
+                        return {"cancelled" if task.state == "cancelled" else "paused": True}
+                    delay = retry_delay(exc, attempt, refreshable=task.details.get("resource_type") == "page")
+                    if delay is None:
+                        reason = (f"下载源返回 HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError)
+                            else "下载源连接中断或响应不完整")
+                        raise ValueError(f"{reason}，已保留下载进度；可重试或更换来源") from exc
+                    phase = f"连接中断，{delay} 秒后重连（{attempt + 1}/{len(RETRY_DELAYS)}）"
+                    task.state, task.speed, task.eta = "downloading", 0, None
+                    task.details = {**task.details, "retry_wait": True, "phase": phase}
+                    amount = task.progress
+                report(amount, phase)
+                await wait_to_retry(delay)
+    finally:
+        with session() as db:
+            task = db.get(DownloadTask, task_id)
+            task.details = {**task.details, "retry_wait": False}
 
 
 async def _dispatch_download(task_id, report, internal=False):

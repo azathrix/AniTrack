@@ -7,6 +7,7 @@ import shutil
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from pathlib import PurePosixPath
 
+from .download_retry import IncompleteDownload
 from .network import client, http_url
 
 
@@ -188,7 +189,7 @@ async def prepare_hls(uri, headers, cache, progress):
                             raise ValueError("HLS 密钥无效")
                         progress(received + written, completed, total, transferred)
                 if not written or (expected and written != expected) or (resource["range"] and written != length):
-                    raise ValueError("HLS 分片不完整，请重试")
+                    raise IncompleteDownload("HLS 分片不完整，请重试")
                 if resource["key"] and (written != 16 or (path.exists() and path.read_bytes() != temp.read_bytes())):
                     raise ValueError("HLS 密钥已变化或无效，无法继续已有下载")
             os.replace(temp, path)
