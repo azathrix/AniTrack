@@ -1,0 +1,27 @@
+{
+  "name": "anitrack-desktop",
+  "productName": "AniTrack",
+  "version": "0.2.0",
+  "description": "AniTrack 媒体库与追番助手",
+  "author": "AniTrack",
+  "private": true,
+  "main": "main.cjs",
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "electronDist": "node_modules/electron/dist",
+    "appId": "io.github.azathrix.anitrack",
+    "directories": { "output": "../.artifacts/release" },
+    "files": ["main.cjs", "preload.cjs", "updates.cjs"],
+    "extraResources": [
+      { "from": "../.artifacts/service/AniTrackService", "to": "service" },
+      { "from": "../frontend/dist", "to": "web" },
+      { "from": "../.artifacts/anitrack.ico", "to": "anitrack.ico" }
+    ],
+    "win": { "target": ["nsis", "zip"], "icon": "../.artifacts/anitrack.ico" },
+    "nsis": { "oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true, "artifactName": "AniTrack-Setup.exe" },
+    "artifactName": "AniTrack-Portable.${ext}"
+  }
+}

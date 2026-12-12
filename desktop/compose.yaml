@@ -1,0 +1,36 @@
+services:
+  anitrack:
+    image: ghcr.io/azathrix/anitrack:0.2.0
+    restart: unless-stopped
+    init: true
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "${PORT:-9527}:8080"
+    environment:
+      TZ: Asia/Hong_Kong
+      ANITRICK_CONFIG_DIR: /config
+      ANITRICK_ALLOWED_ROOTS: /media
+      ANITRICK_RESOLVER_URL: ${RESOLVER_URL:-}
+      ANITRICK_RESOLVER_TOKEN: ${RESOLVER_TOKEN:-}
+    volumes:
+      - ${CONFIG_PATH:-./config}:/config
+      - ${MEDIA_PATH:-./media}:/media
+    stop_grace_period: 45s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+  resolver:
+    profiles: [browser]
+    image: ghcr.io/azathrix/anitrack-resolver:0.2.0
+    restart: unless-stopped
+    init: true
+    environment:
+      RESOLVER_TOKEN: ${RESOLVER_TOKEN:-}
+    read_only: true
+    tmpfs: [/tmp]
+    shm_size: 256mb
+    pids_limit: 256
+    mem_limit: 1g
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]

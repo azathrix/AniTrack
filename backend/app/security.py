@@ -44,6 +44,8 @@ def new_session(db) -> str:
 
 
 def require_admin(request: Request):
+    if getattr(request.state, "desktop_authenticated", False):
+        return
     token = request.cookies.get("anitrick_session", "")
     with session() as db:
         row = db.scalar(select(Session).where(Session.token_hash == hashlib.sha256(token.encode()).hexdigest()))

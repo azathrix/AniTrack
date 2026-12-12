@@ -156,7 +156,7 @@ export function SettingsPage() {
                 <div className="section-title">
                   <div>
                     <h2>媒体目录</h2>
-                    <p>应用通过容器挂载路径访问文件。</p>
+                    <p>{window.aniTrack ? "选择允许 AniTrack 访问的媒体文件夹。" : "应用通过容器挂载路径访问文件。"}</p>
                   </div>
                   <Button
                     size="sm"
@@ -214,7 +214,7 @@ export function SettingsPage() {
                   <div className="settings-empty">
                     <FolderOpen size={30} />
                     <small>
-                      允许挂载范围：{config.data?.roots?.join("、")}
+                      允许访问范围：{config.data?.roots?.join("、")}
                     </small>
                   </div>
                 )}
@@ -745,7 +745,7 @@ export function SettingsPage() {
                 <option value="movie">电影</option>
               </select>
             </Field>
-            <Field label="容器内目录">
+            <Field label={window.aniTrack ? "媒体文件夹" : "容器内目录"}>
               <PathInput
                 value={libraryForm.path}
                 onChange={(v) => setLibraryForm({ ...libraryForm, path: v })}

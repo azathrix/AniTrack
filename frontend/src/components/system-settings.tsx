@@ -1,3 +1,4 @@
+import { VersionSettings } from "./version-settings";
 import { Database } from "lucide-react";
 import { post, type Row } from "../api";
 import { Button } from "./ui/button";
@@ -14,13 +15,14 @@ export function SystemSettings({ config }: { config?: Row }) {
         </div>
         <Badge state="collected">v{config?.version}</Badge>
       </div>
+      <VersionSettings />
       <div className="settings-item">
         <span className="item-icon">
           <Database size={22} />
         </span>
         <div>
           <strong>数据库快照</strong>
-          <small>保存一致性备份到 /config/backups。</small>
+          <small>保存到配置目录的 backups 文件夹。</small>
         </div>
         <Button
           variant="outline"
@@ -33,7 +35,7 @@ export function SystemSettings({ config }: { config?: Row }) {
         </Button>
       </div>
       <div className="callout">
-        完整备份请保存整个 /config 目录，其中 secret.key
+        完整备份请保存整个配置目录，其中 secret.key
         用于解密下载器与元数据凭据。升级前会自动创建数据库快照。
       </div>
       <dl className="system-facts">

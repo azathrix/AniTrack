@@ -162,3 +162,16 @@ test("下载并发设置可保存并校验范围", async ({ page }) => {
   await open();
   await expect(connections).toHaveValue("4");
 });
+
+test("服务器检查更新保留登录管理且不直接执行升级", async ({ page }) => {
+  await page.route("**/api/v1/version/latest", route => route.fulfill({json: {
+    available:true, latest:"0.10.0", url:"https://github.com/azathrix/AniTrack/releases/tag/v0.10.0",
+  }}));
+  await settingsPage(page);
+  await page.getByRole("button", {name:"系统维护"}).click();
+  await page.getByRole("button", {name:"检查更新"}).click();
+  await expect(page.getByText("发现新版本 v0.10.0")).toBeVisible();
+  await expect(page.getByRole("link",{name:"查看发布与升级说明"})).toHaveAttribute("href",/releases\/tag\/v0\.10\.0$/);
+  await expect(page.getByRole("button",{name:"下载更新"})).toHaveCount(0);
+  await expect(page.locator('[aria-label="退出登录"]')).toHaveCount(1);
+});

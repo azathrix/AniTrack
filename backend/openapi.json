@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "AniTrack API",
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "paths": {
     "/api/health": {
@@ -4762,6 +4762,22 @@
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/version/latest": {
+      "get": {
+        "summary": "Check Version",
+        "operationId": "check_version_api_v1_version_latest_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           }

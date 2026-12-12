@@ -225,8 +225,8 @@ export default function App() {
               <span>设置</span>
             </NavLink>
             <div className="sidebar-footer">
-              <span>AniTrack v0.1.0</span>
-              <button
+              <span>AniTrack v{auth.data.version}</span>
+              {!auth.data.desktop && <button
                 aria-label="退出登录"
                 onClick={async () => {
                   await post("/auth/logout");
@@ -235,7 +235,7 @@ export default function App() {
                 }}
               >
                 <LogOut size={15} />
-              </button>
+              </button>}
             </div>
           </div>
         </aside>

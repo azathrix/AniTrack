@@ -2,7 +2,11 @@
 
 <img src="frontend/public/anitrack-logo.png" alt="AniTrack" width="240">
 
-运行在 NAS 上的媒体管理与追番 Web 应用。把发现、下载、匹配、整理和 Jellyfin 收录连接起来，桌面与手机均可使用。
+AniTrack 支持独立的 Windows 客户端和 Docker 服务器。Windows 版免登录，下载后即可使用。服务器版适合 NAS 常驻运行，保留管理员认证，支持电脑和手机访问。
+
+[官网](https://azathrix.github.io/AniTrack/) · [最新版本](https://github.com/azathrix/AniTrack/releases/latest) · [安装、升级和版本计划](docs/releases.md)
+
+Windows 安装版选择 AniTrack-Setup.exe，免安装版完整解压 AniTrack-Portable.zip。进入「设置 → 系统维护」可检查更新。下文的容器部署步骤仅适用于服务器。
 
 ## 功能
 

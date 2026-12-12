@@ -293,6 +293,11 @@ export function PathInput({
     [content, setContent] = useState<Row>({ directories: [] }),
     { run, busy } = useAction([]);
   async function load(path = "") {
+    if (window.aniTrack) {
+      const folder = await run(() => window.aniTrack!.chooseFolder(), "", ["settings"]);
+      if (folder) onChange(folder);
+      return;
+    }
     const data = await run(
       () => api(`/paths?path=${encodeURIComponent(path)}`),
       "",
@@ -308,7 +313,7 @@ export function PathInput({
         <input
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          placeholder="容器内的挂载目录"
+          placeholder={window.aniTrack ? "选择本机目录" : "容器内的挂载目录"}
         />
         <Button
           type="button"

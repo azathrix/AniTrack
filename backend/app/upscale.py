@@ -61,7 +61,10 @@ def save_settings(data: NodeInput):
     value = data.model_dump(exclude={"token"})
     with session() as db:
         previous = get_setting(db, "upscale")
-        value["secrets"] = encrypt({"token": data.token}) if data.token else previous.get("secrets", "")
+        if previous.get("local") and data.url == previous.get("url") and not data.token:
+            value["local"] = True
+        value["secrets"] = encrypt({"token": data.token}) if data.token else (
+            "" if previous.get("local") and not value.get("local") else previous.get("secrets", ""))
         if data.automatic and (not data.url or not value["secrets"]):
             raise ValueError("开启自动超分前请填写节点地址和令牌")
         set_setting(db, "upscale", value)

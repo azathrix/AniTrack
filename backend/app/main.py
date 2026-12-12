@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
+from . import VERSION
 from .config import settings
 from .catalog import missing_episode, work_views
 from .attention import router as attention_router
@@ -52,6 +53,8 @@ from .watch_progress import router as watch_progress_router
 @asynccontextmanager
 async def lifespan(app):
     init_db()
+    if initialize := getattr(app.state, "desktop_initialize", None):
+        initialize()
     from .bundled_rules import install_defaults
     install_defaults()
     from .cinema import CinemaPages
@@ -65,7 +68,7 @@ async def lifespan(app):
         await close_sessions()
 
 
-app = FastAPI(title="AniTrack API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="AniTrack API", version=VERSION, lifespan=lifespan)
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_admin)])
 attempts = {}
 
@@ -103,11 +106,13 @@ async def upstream(_, error):
 def health():
     with session() as db:
         db.scalar(select(func.count()).select_from(Admin))
-    return {"status": "ok", "version": "0.1.0"}
+    return {"status": "ok", "version": VERSION}
 
 
 @app.get("/api/v1/auth/status")
 def auth_status(request: Request):
+    if getattr(request.state, "desktop_authenticated", False):
+        return {"initialized": True, "authenticated": True, "desktop": True, "version": VERSION}
     with session() as db:
         initialized = bool(db.scalar(select(Admin)))
     try:
@@ -115,7 +120,7 @@ def auth_status(request: Request):
         authenticated = True
     except HTTPException:
         authenticated = False
-    return {"initialized": initialized, "authenticated": authenticated}
+    return {"initialized": initialized, "authenticated": authenticated, "version": VERSION}
 
 
 def login_limit(request):
@@ -1256,6 +1261,12 @@ async def resolve_rule(identity: str, data: dict = Body(...)):
     return await resource_provider(rule.document).resolve(data["url"])
 
 
+@router.get("/version/latest")
+async def check_version():
+    from .releases import latest
+    return await latest()
+
+
 @router.get("/settings")
 def read_settings():
     with session() as db:
@@ -1263,7 +1274,7 @@ def read_settings():
         return {"providers": {**{k: v for k, v in providers.items() if k != "secrets"},
             "configured": list(decrypt(providers.get("secrets", "")).keys())},
             "transfer": options(db).model_dump(), "network": get_setting(db, "network"), "naming": get_setting(db, "naming"), "storage": get_setting(db, "storage"),
-            "resolver": bool(settings().resolver_url), "roots": [str(p) for p in settings().roots], "version": "0.1.0"}
+            "resolver": bool(settings().resolver_url), "roots": [str(p) for p in settings().roots], "version": VERSION}
 
 
 @router.put("/settings/{section}")
