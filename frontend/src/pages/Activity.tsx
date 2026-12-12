@@ -486,6 +486,7 @@ export function DownloadsPage() {
                   {item.eta > 0 && item.eta < 8640000 && (
                     <span>约 {Math.ceil(item.eta / 60)} 分钟</span>
                   )}
+                  {item.state==="queued" && item.details?.retry_at && <span role="status">{item.details.phase} · {new Date(item.details.retry_at).toLocaleTimeString()} 自动恢复</span>}
                   {item.state === "downloading" && item.details?.retry_wait && (
                     <span role="status">{item.details.phase}</span>
                   )}
@@ -503,6 +504,8 @@ export function DownloadsPage() {
                 <strong>
                   {(item.details?.builtin || ["http", "ffmpeg"].includes(item.details?.engine)) && !item.details?.total_bytes && item.progress < 1 ? (item.state === "queued" ? "排队中" : item.state === "failed" ? "失败" : item.state === "cancelled" ? "已取消" : item.details?.retry_wait ? "重连中" : item.details?.phase || "准备中") : <>{Math.round((item.progress || 0) * 100)}<small>%</small></>}
                 </strong>
+                {item.state==="downloading" && item.speed>0 && item.details?.received_bytes>0 && <span>{bytes(item.speed)}/s</span>}
+                {item.details?.fragments_total>0 && <span>{item.details.fragments_done}/{item.details.fragments_total} 片</span>}
                 <span>{item.details?.received_bytes ? `已下载 ${bytes(item.details.received_bytes)}` : `${bytes(item.speed || 0)}/s`}</span>
               </div>
               <div className="row-actions">

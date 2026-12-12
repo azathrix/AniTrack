@@ -11,6 +11,7 @@ from sqlalchemy import delete, or_, select
 
 from .db import get_setting, session, set_setting
 from .download_control import builtin
+from .download_retry import RetryLater, options
 from .models import DownloadTask, ExternalIdentity, Feed, Job, Library, Setting, Subscription, TorrentPreview, now
 
 logger = logging.getLogger("anitrick.jobs")
@@ -104,6 +105,9 @@ async def run_job(identity):
                 return
         job.state, job.attempts, job.updated_at = "running", job.attempts + 1, now()
         kind, payload = job.kind, job.payload
+        if kind == "download" and task.details.get("retry_at"):
+            task.details = {**task.details, "retry_at": None, "phase": "正在重连"}
+            job.payload = {k: v for k, v in payload.items() if k != "retry_at"}
         # Persist attempt time even on network failure to prevent a 30-second retry loop.
         if kind == "scan" and (item := db.get(Library, payload["library_id"])):
             item.last_scan = now()
@@ -157,6 +161,20 @@ async def run_job(identity):
                     job.state = task.state
                 task.speed, task.eta = 0, None
         raise
+    except RetryLater as exc:
+        with session(immediate=True) as db:
+            job = db.get(Job, identity)
+            task = db.get(DownloadTask, payload["task_id"])
+            if task.state in {"cancelled", "pausing", "paused"}:
+                job.state = task.state = "cancelled" if task.state == "cancelled" else "paused"
+            else:
+                due = (datetime.now(timezone.utc) + timedelta(seconds=exc.seconds)).isoformat()
+                job.state, job.updated_at, job.message = "queued", now(), str(exc)
+                job.payload = {**job.payload, "retry_at": due}
+                task.state, task.error = "queued", ""
+                task.details = {**task.details, "retry_at": due, "phase": str(exc),
+                    "cooldowns": exc.cooldowns + 1}
+            task.speed, task.eta = 0, None
     except Exception as exc:
         with session() as db:
             job = db.get(Job, identity)
@@ -220,14 +238,18 @@ async def worker():
     try:
         while True:
             active = {task: kind for task, kind in active.items() if not task.done()}
+            if tick % 5 == 0:
+                download_limit = options().downloads
             for lane, limit in LANE_LIMITS.items():
+                if lane == "transfer":
+                    limit = download_limit
                 available = limit - sum(value == lane for value in active.values())
                 kinds = [kind for kind, value in JOB_LANES.items() if value == lane]
                 for _ in range(available):
                     with session() as db:
                         query = select(Job).where(Job.state == "queued").order_by(Job.created_at, Job.id)
                         query = query.where(Job.kind.in_(kinds) if kinds else Job.kind.not_in(JOB_LANES))
-                        query = query.where(or_(Job.kind != "upscale", Job.payload["retry_at"].as_string().is_(None),
+                        query = query.where(or_(Job.kind.not_in(["upscale", "download"]), Job.payload["retry_at"].as_string().is_(None),
                             Job.payload["retry_at"].as_string() <= now()))
                         if lane == "upscale":
                             query = query.order_by(None).order_by(Job.payload["priority"].as_string().desc(), Job.created_at, Job.id)

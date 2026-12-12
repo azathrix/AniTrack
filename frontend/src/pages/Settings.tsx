@@ -1,3 +1,4 @@
+import { TransferSettings } from "../components/transfer-settings";
 import { SystemSettings } from "../components/system-settings";
 import { useEffect, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -683,6 +684,7 @@ export function SettingsPage() {
                   </div>
                 </div>
               </section>
+              <TransferSettings value={config.data?.transfer} />
               <section className="settings-panel">
                 <h2>网络代理</h2>
                 <p className="muted">

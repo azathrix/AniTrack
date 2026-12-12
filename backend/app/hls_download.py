@@ -1,4 +1,5 @@
 """Durable VOD fragments. Only complete fragments enter the local mux playlist."""
+import asyncio
 import hashlib
 import json
 import os
@@ -7,7 +8,9 @@ import shutil
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from pathlib import PurePosixPath
 
-from .download_retry import IncompleteDownload
+import httpx
+
+from .download_retry import IncompleteDownload, TRANSIENT, options, retry_delay, server_delay
 from .network import client, http_url
 
 
@@ -140,11 +143,21 @@ class Playlist:
         return [start, int(length)]
 
 
+class FragmentFailure(Exception):
+    """One retry round per playlist. Verified resources stay in the checkpoint."""
+    def __init__(self, errors, received, total):
+        self.received, self.total = received, total
+        super().__init__("分片下载中断")
+        self.errors = errors
+
+
 async def prepare_hls(uri, headers, cache, progress):
     cache.mkdir(parents=True, exist_ok=True)
     headers = {k: v for k, v in headers.items() if k.lower() not in {"range", "accept-encoding", "content-length"}}
     headers["Accept-Encoding"] = "identity"
     async with client() as http:
+        policy = options()
+        policy.configure(http)
         parser = Playlist(http, headers, cache)
         main = await parser.read(uri)
         shape = {"playlists": parser.playlists, "resources": [{**r, "url": canonical(r["url"])} for r in parser.resources]}
@@ -156,14 +169,22 @@ async def prepare_hls(uri, headers, cache, progress):
         atomic_json(checkpoint_path, checkpoint)
         received, completed, transferred = 0, 0, 0
         total = len(parser.resources)
+        pending, active, errors = [], {}, {}
         for resource in parser.resources:
-            path = cache / resource["name"]
-            size = checkpoint["files"].get(resource["name"])
+            name = resource["name"]
+            path = cache / name
+            size = checkpoint["files"].get(name)
             if size and path.exists() and path.stat().st_size == size and not resource["key"]:
                 received += size
                 completed += 1
-                progress(received, completed, total, transferred)
-                continue
+            else:
+                pending.append(resource)
+        progress(received, completed, total, transferred)
+
+        async def fetch(resource):
+            nonlocal received, completed, transferred
+            name = resource["name"]
+            path = cache / name
             request_headers = dict(headers)
             if resource["range"]:
                 start, length = resource["range"]
@@ -171,6 +192,8 @@ async def prepare_hls(uri, headers, cache, progress):
             temp = path.with_suffix(".part")
             async with http.stream("GET", resource["url"], headers=request_headers) as response:
                 response.raise_for_status()
+                if "text/html" in response.headers.get("content-type", "").lower():
+                    raise IncompleteDownload("来源返回网页，无法保存分片")
                 if response.headers.get("content-encoding", "identity") != "identity":
                     raise ValueError("下载源返回压缩分片，无法安全保存")
                 if resource["range"] and (response.status_code != 206 or response.headers.get("content-range", "").split("/")[0]
@@ -187,17 +210,52 @@ async def prepare_hls(uri, headers, cache, progress):
                         transferred += len(chunk)
                         if resource["key"] and written > 16:
                             raise ValueError("HLS 密钥无效")
-                        progress(received + written, completed, total, transferred)
+                        active[name] = written
+                        progress(received + sum(active.values()), completed, total, transferred)
                 if not written or (expected and written != expected) or (resource["range"] and written != length):
                     raise IncompleteDownload("HLS 分片不完整，请重试")
                 if resource["key"] and (written != 16 or (path.exists() and path.read_bytes() != temp.read_bytes())):
                     raise ValueError("HLS 密钥已变化或无效，无法继续已有下载")
             os.replace(temp, path)
             checkpoint["files"][resource["name"]] = written
-            atomic_json(checkpoint_path, checkpoint)
+            active.pop(name, None)
             received += written
             completed += 1
-            progress(received, completed, total, transferred)
+            progress(received + sum(active.values()), completed, total, transferred)
+
+        # Start conservatively. Isolated failures go to the next round, while
+        # origin-wide errors stop issuing requests until the connection recovers.
+        width = min(2, policy.parallelism())
+        cursor = 0
+        while cursor < len(pending):
+            width = min(width, policy.parallelism())
+            batch = pending[cursor:cursor + width]
+            cursor += len(batch)
+            try:
+                results = await asyncio.gather(*(fetch(r) for r in batch), return_exceptions=True)
+            finally:
+                atomic_json(checkpoint_path, checkpoint)
+            failed = 0
+            throttled = False
+            for resource, error in zip(batch, results):
+                if not isinstance(error, BaseException):
+                    continue
+                active.pop(resource["name"], None)
+                if not isinstance(error, TRANSIENT):
+                    raise error
+                if isinstance(error, httpx.HTTPStatusError):
+                    if error.response.status_code in {401, 403, 404, 410}:
+                        raise error
+                    if retry_delay(error, 0) is None and not server_delay(error):
+                        raise error
+                    throttled |= error.response.status_code in {429, 503} or bool(server_delay(error))
+                errors[resource["name"]] = error
+                failed += 1
+            if throttled or (failed == len(batch) and len(errors) >= 2):
+                break
+            width = max(1, width // 2) if failed else min(policy.parallelism(), width + 2)
+        if errors:
+            raise FragmentFailure(errors, received, total)
         for playlist in parser.playlists:
             (cache / playlist["name"]).write_text("\n".join(playlist["lines"]) + "\n", encoding="utf-8")
         return cache / main

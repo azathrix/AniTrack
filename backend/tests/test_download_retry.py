@@ -95,6 +95,9 @@ async def test_interruption_resumes_verified_bytes(transfer, monkeypatch, mode):
 
 
 async def test_persistent_failure_stops_and_preserves_progress(transfer, monkeypatch):
+    # Disabling delayed recovery retains the original bounded retry contract.
+    with session() as db:
+        set_setting(db, "transfer", {"auto_recover": False})
     identity, job_id, root = transfer
     requests = []
 
@@ -276,3 +279,147 @@ async def test_real_http_disconnect_is_resumed(transfer, monkeypatch):
     assert f"Range: bytes={len(PREFIX) - 65536}-" in requests[1]
     assert snapshot(identity).state == "completed", snapshot(identity).error
     assert (root / f"{identity}.mp4").read_bytes() == BODY
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_delayed_recovery_keeps_job_and_releases_slot(transfer, monkeypatch, status):
+    from app.jobs import recover_download_jobs
+    from datetime import datetime, timezone
+    identity, job_id, _ = transfer
+    serve_with(monkeypatch, lambda req: httpx.Response(status, headers={"Retry-After": "180"}))
+    await run_job(job_id)
+    recover_download_jobs()
+    with session() as db:
+        job = db.get(Job, job_id)
+        task = db.get(DownloadTask, identity)
+        assert task.state == job.state == "queued"
+        assert job.payload["retry_at"] == task.details["retry_at"]
+        assert (datetime.fromisoformat(job.payload["retry_at"]) - datetime.now(timezone.utc)).total_seconds() > 175
+        assert str(status) in task.details["phase"]
+    serve_with(monkeypatch, lambda req: httpx.Response(200, content=BODY))
+    await run_job(job_id)
+    assert snapshot(identity).state == "completed" and not snapshot(identity).details["retry_at"]
+
+
+@pytest.mark.parametrize("ignore", [False, True])
+async def test_parallel_ranges_and_sequential_fallback(transfer, monkeypatch, ignore):
+    identity, job_id, root = transfer
+    media = b"".join(bytes([i]) * 1048576 for i in range(9))
+    headers = {"ETag": '"stable"', "accept-ranges": "bytes"}
+    active = peak = 0
+
+    async def serve(request):
+        nonlocal active, peak
+        if "range" not in request.headers:
+            return httpx.Response(200, headers=headers, content=media)
+        active += 1
+        peak = max(active, peak)
+        await asyncio.sleep(0.01)
+        active -= 1
+        if ignore:
+            return httpx.Response(200, headers=headers, content=media)
+        assert request.headers["if-range"] == '"stable"'
+        first, last = map(int, request.headers["range"][6:].split("-"))
+        return httpx.Response(206, headers={**headers, "content-range": f"bytes {first}-{last}/{len(media)}"},
+            content=media[first:last+1])
+
+    serve_with(monkeypatch, serve)
+    await run_job(job_id)
+    assert snapshot(identity).state == "completed", snapshot(identity).error
+    assert 2 <= peak <= 6
+    assert (root / f"{identity}.mp4").read_bytes() == media
+
+
+async def test_progress_renews_retry_budget(transfer, monkeypatch):
+    identity, job_id, root = transfer
+    calls = 0
+    media = BODY * 2
+
+    def serve(request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, headers={"Content-Length": str(len(media))}, content=media[:calls*len(PREFIX)])
+
+    serve_with(monkeypatch, serve)
+    await run_job(job_id)
+    assert calls == 8 and snapshot(identity).state == "completed"
+    assert (root / f"{identity}.mp4").read_bytes() == media
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_only_switch_to_verified_episode(media_fixture, monkeypatch, changed):
+    from app.models import Subscription
+    from app.schemas import WebsiteInput
+    from app.websites import switch_download_source
+    target = dict(work_id=media_fixture["work_id"], library_id=media_fixture["library_id"], season=1)
+    primary = dict(source="https://one.test", rule_id="one", road=0)
+    backup = WebsiteInput(**target, source="https://two.test", rule_id="two").model_dump()
+    anchor = {"episode": 2, "url": "https://two.test/2"}
+    with session() as db:
+        sub = Subscription(**target, binding=primary, kind="kazumi", baseline=1)
+        task = DownloadTask(**target, title="第二集", episode=2, uri="https://one.test/2", resource_key="orig",
+            details={"builtin": True, "source_selection": primary, "rule_id": "one", "local_path": "old"})
+        db.add_all([sub, task])
+        db.flush()
+        identity = task.id
+        set_setting(db, "backup_source:"+sub.id, {"primary": primary, "source": backup, "anchors": [anchor]})
+    monkeypatch.setattr("app.websites.alternatives", lambda *_: [backup])
+    monkeypatch.setattr("app.websites.website_snapshot", AsyncMock(return_value={"road_name": "线路",
+        "entries": [{**anchor, "episode": 3 if changed else 2, "state": "missing", "title": "第二集"}]}))
+    assert await switch_download_source(identity, "断线") == (not changed)
+    task = snapshot(identity)
+    if changed:
+        assert task.uri == "https://one.test/2"
+    else:
+        assert task.uri == anchor["url"] and task.details["attempt_history"][0]["local_path"] == "old"
+        assert task.details["attempt_id"] != identity and "local_path" not in task.details
+
+
+@pytest.mark.parametrize("limited", [True, False])
+async def test_fragment_backfill_and_throttle(transfer, monkeypatch, limited):
+    from app.hls_download import prepare_hls
+    from app.transfers import _download_with_retries
+    identity, _, root = transfer
+    with session() as db:
+        set_setting(db, "transfer", {"playback_first": False})
+    manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n" + "".join(
+        f"#EXTINF:1,\n{i}.ts\n" for i in range(20)) + "#EXT-X-ENDLIST\n"
+    requests, peaks = [], []
+    active = 0
+
+    async def serve(request):
+        nonlocal active
+        path = request.url.path
+        if path.endswith("m3u8"):
+            peaks.append(0)
+            return httpx.Response(200, text=manifest)
+        requests.append(path)
+        active += 1
+        peaks[-1] = max(active, peaks[-1])
+        await asyncio.sleep(0.002)
+        active -= 1
+        if path == "/0.ts" and len(peaks) == 1:
+            if limited:
+                return httpx.Response(429)
+            raise httpx.ReadTimeout("stalled")
+        return httpx.Response(200, content=b"part")
+
+    async def dispatch(*args, **kwargs):
+        return await prepare_hls("https://media.test/list.m3u8", {}, root, lambda *_: None)
+
+    serve_with(monkeypatch, serve, "hls_download")
+    monkeypatch.setattr("app.transfers._dispatch_download", dispatch)
+    assert (await _download_with_retries(identity, lambda *_: None)).exists()
+    assert len(requests) == 21 and requests.count("/0.ts") == 2
+    if limited:
+        assert peaks == [2, 3]
+    else:
+        assert requests[-1] == "/0.ts" and peaks == [6, 1]
+
+
+def test_transfer_settings_validate_and_merge(client):
+    url = "/api/v1/settings/transfer"
+    assert client.put(url, json={"connections": 13}).status_code == 400
+    assert client.put(url, json={"connections": 3}).is_success
+    assert client.put(url, json={"cache_mb": 0}).is_success
+    settings = client.get("/api/v1/settings").json()["transfer"]
+    assert settings["connections"] == 3 and settings["cache_mb"] == 0

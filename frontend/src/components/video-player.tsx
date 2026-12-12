@@ -4,7 +4,7 @@ import Hls from "hls.js";
 import { api, ApiError, type Row } from "../api";
 
 // Keep player-specific behavior here so plugins (including danmaku) don't affect source selection.
-export function VideoPlayer({ prefs, startAt, onTime, onFinish, url, type, storageKey, contextKey, selection, initialGeneration = 0, onRegistered, onError }: { prefs:{intro:number;outro:number;auto:boolean}; startAt:number; onTime:(time:number)=>void; onFinish?:()=>void; url: string; type: string; storageKey: string; contextKey: string; selection: Row; initialGeneration?: number; onRegistered?: (id: number) => void; onError: (message: string) => void }) {
+export function VideoPlayer({ prefs, startAt, onTime, onFinish, url, type, storageKey, contextKey, selection, initialGeneration = 0, onRegistered, onError }: { prefs:{intro:number;outro:number;auto:boolean}; startAt:number; onTime:(time:number)=>void; onFinish?:()=>void; url: string; type: string; storageKey: string; contextKey: string; selection: Row; initialGeneration?: number; onRegistered?: (id: number) => void; onError: (message: string, network?: boolean) => void }) {
   const controls = useRef({prefs,onTime,onFinish,startAt});
   controls.current={prefs,onTime,onFinish,startAt};
   const container = useRef<HTMLDivElement>(null);
@@ -18,7 +18,7 @@ export function VideoPlayer({ prefs, startAt, onTime, onFinish, url, type, stora
   generationRef.current = initialGeneration;
   useEffect(() => {
     if (!container.current) return;
-    let hls: Hls | undefined;
+    let hls: Hls | undefined, networkTimer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false, art: Artplayer | undefined, loaded = false, savedAt = 0, sequence = 0;
     let sessionId: number | undefined;
     let expectedSession = generationRef.current, registration: Promise<Row | undefined> | undefined;
@@ -91,9 +91,23 @@ export function VideoPlayer({ prefs, startAt, onTime, onFinish, url, type, stora
       fullscreen: true, pip: true, hotkey: true, mutex: true,
       customType: { m3u8(video, source) {
         if (Hls.isSupported()) {
-          hls = new Hls({ maxBufferLength: 30, maxMaxBufferLength: 60 });
+          hls = new Hls({ maxBufferLength: 60, maxMaxBufferLength: 180 });
+          let reconnects = 0;
+          hls.on(Hls.Events.FRAG_BUFFERED, () => { reconnects = 0; });
           hls.on(Hls.Events.ERROR, (_, data) => {
-            if (data.fatal) { hls?.stopLoad(); errorHandler.current("视频加载失败，请重试或换源。"); }
+            if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR && hls) {
+              hls.config.maxBufferLength = Math.min(180, hls.config.maxBufferLength + 30);
+            }
+            if (data.fatal && data.type === Hls.ErrorTypes.NETWORK_ERROR && reconnects < 3) {
+              clearTimeout(networkTimer);
+              networkTimer = setTimeout(() => {
+                if (disposed || !hls) return;
+                if (!hls.levels.length) hls.loadSource(source);
+                else hls.startLoad(video.currentTime);
+              }, 1000 * 2 ** reconnects++);
+              return;
+            }
+            if (data.fatal) { hls?.stopLoad(); errorHandler.current("视频加载失败，请重试或换源。", data.type === Hls.ErrorTypes.NETWORK_ERROR); }
           });
           hls.loadSource(source); hls.attachMedia(video);
         } else if (video.canPlayType("application/vnd.apple.mpegurl")) video.src = source;
@@ -136,10 +150,10 @@ export function VideoPlayer({ prefs, startAt, onTime, onFinish, url, type, stora
     art.on("video:seeked", save);
     art.on("video:ended", finish);
     art.on("video:error", () => errorHandler.current(art?.video.error?.code === 3 || art?.video.error?.code === 4
-      ? "浏览器无法播放这个视频格式，请换源或使用本地播放器。" : "视频加载失败，请重试或换源。"));
+      ? "浏览器无法播放这个视频格式，请换源或使用本地播放器。" : "视频加载失败，请重试或换源。", art?.video.error?.code === 2));
     }
     void start().catch(error => { if (!disposed) errorHandler.current(error.message); });
-    return () => { disposed = true; clearTimeout(retryTimer); controller.abort(); save(); window.removeEventListener("pagehide", save); window.removeEventListener("online", reconnect); document.removeEventListener("visibilitychange", hidden); loaded = false; hls?.destroy(); art?.destroy(false); };
+    return () => { disposed = true; clearTimeout(networkTimer); clearTimeout(retryTimer); controller.abort(); save(); window.removeEventListener("pagehide", save); window.removeEventListener("online", reconnect); document.removeEventListener("visibilitychange", hidden); loaded = false; hls?.destroy(); art?.destroy(false); };
   }, [url, type, storageKey, contextKey]);
   return <div ref={container} className="video-player" aria-label="视频播放器" />;
 }

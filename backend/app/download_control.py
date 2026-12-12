@@ -76,6 +76,11 @@ def local_action(db, task, action):
     """Called only for built-in transfers or not-yet-submitted external jobs."""
     jobs = jobs_for(db, task.id)
     running = any(job.state == "running" for job in jobs)
+    if task.details.get("retry_at"):
+        task.details = {**task.details, "retry_at": None}
+        for job in jobs:
+            if job.state == "queued":
+                job.payload = {**job.payload, "retry_at": None}
     if action == "pause":
         task.state = "pausing" if running else "paused"
         task.speed, task.eta = 0, None

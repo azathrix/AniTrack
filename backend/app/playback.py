@@ -3,13 +3,17 @@ import asyncio
 import re
 import secrets
 import time
+from collections import OrderedDict
 from urllib.parse import urljoin, urlsplit
+
+import httpx
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .db import session
+from .download_retry import mark_watching, options
 from .media import VIDEO_EXTENSIONS
 from .models import MediaFile, Rule
 from .network import client, http_url
@@ -32,10 +36,66 @@ class PlaybackInput(BaseModel):
     episode_id: str = Field(default="", max_length=128)
 
 
-def prune():
+# Session-scoped handles prevent sharing one source's authenticated bytes with another.
+_cache = OrderedDict()
+_cache_bytes = 0
+MAX_SEGMENT = 8 * 1024 * 1024
+
+
+def remember(identity, resource, data, mime, budget):
+    global _cache_bytes
+    if identity not in sessions or not data or len(data) > min(MAX_SEGMENT, budget):
+        return
+    key = (identity, resource)
+    if key in _cache:
+        return
+    _cache[key] = (data, mime)
+    _cache_bytes += len(data)
+    while _cache_bytes > budget:
+        _cache_bytes -= len(_cache.popitem(last=False)[1][0])
+
+
+async def prefetch(identity, value, resource):
+    url, _ = value["resources"][resource]
+    try:
+        async with value["http"].stream("GET", url, timeout=8, headers={**value["headers"], "Accept-Encoding": "identity"}) as response:
+            mime = response.headers.get("content-type", "application/octet-stream")
+            if (response.status_code != 200 or "no-store" in response.headers.get("cache-control", "").lower()
+                    or "html" in mime.lower() or "mpegurl" in mime.lower()
+                    or response.headers.get("content-encoding", "identity") != "identity"):
+                return
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                data.extend(chunk)
+                if len(data) > MAX_SEGMENT:
+                    return
+            if int(response.headers.get("content-length", len(data))) == len(data):
+                remember(identity, resource, bytes(data), mime, value["budget"])
+    except (httpx.HTTPError, ValueError):
+        # Speculation is optional. The foreground request retains normal error handling.
+        return
+    finally:
+        value["pending"].pop(resource, None)
+
+
+def look_ahead(identity, value, resource):
+    following = value["next"].get(resource)
+    if following and not value["pending"] and (identity, following) not in _cache and identity in sessions:
+        value["pending"][following] = asyncio.create_task(prefetch(identity, value, following))
+
+
+async def prune():
     for key, value in list(sessions.items()):
         if value["expires"] <= time.monotonic():
-            sessions.pop(key, None)
+            await close(key)
+
+
+async def close_sessions():
+    global _cache_bytes
+    for key in list(sessions):
+        await close(key)
+    _cache.clear()
+    _cache_bytes = 0
 
 
 def resource_url(identity, value, url, playlist=False):
@@ -51,11 +111,10 @@ def resource_url(identity, value, url, playlist=False):
 
 
 def new_session(media):
-    prune()
     if len(sessions) >= 32:
         raise ValueError("播放会话过多，请关闭不用的播放器后重试")
     identity = secrets.token_urlsafe(24)
-    value = {"expires": time.monotonic() + 7200, "resources": {}, "lookup": {}, "headers": {
+    value = {"next": {}, "pending": {}, "expires": time.monotonic() + 7200, "resources": {}, "lookup": {}, "headers": {
         str(k): str(v) for k, v in media.get("headers", {}).items()
         if "\r" not in str(k) + str(v) and "\n" not in str(k) + str(v)
         and str(k).lower() not in {"host", "range", "content-length", "accept-encoding"}}}
@@ -90,34 +149,51 @@ async def resolve(data: PlaybackInput):
                 if not episode:
                     raise ValueError("剧集已变化，请重新选择")
                 media = await provider.resolve(episode["url"])
+                await prune()
                 return new_session(media)
         except TimeoutError:
             raise ValueError("播放解析超时，请重试或换源") from None
 
 
 @router.post("/sessions/{identity}/close")
-def close(identity: str):
-    sessions.pop(identity, None)
+async def close(identity: str):
+    global _cache_bytes
+    value = sessions.pop(identity, None)
+    if value:
+        pending = list(value["pending"].values())
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        if "http" in value:
+            await value["http"].aclose()
+        for key in list(_cache):
+            if key[0] == identity:
+                _cache_bytes -= len(_cache.pop(key)[0])
     return {"ok": True}
 
 
 def rewrite_manifest(text, base, identity, value):
-    lines = []
+    lines, segments = [], []
+    vod = "#EXT-X-ENDLIST" in text and "#EXT-X-BYTERANGE" not in text
     for line in text.splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             line = resource_url(identity, value, urljoin(base, line), lines[-1].startswith("#EXT-X-STREAM-INF:") if lines else False)
+            if vod and not value["resources"][line.rsplit("/", 1)[1]][1]:
+                segments.append(line.rsplit("/", 1)[1])
         elif line.startswith("#"):
             line = re.sub(r'URI="([^"]+)"', lambda match: 'URI="' + resource_url(identity, value, urljoin(base, match[1]),
                 line.startswith(("#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF:"))) + '"', line)
         lines.append(line)
+    for index, key in enumerate(segments):
+        value["next"][key] = segments[index+1] if index+1 < len(segments) else None
     return "\n".join(lines) + "\n"
 
 
 @router.head("/streams/{identity}/{resource}", include_in_schema=False)
 @router.get("/streams/{identity}/{resource}", response_class=StreamingResponse)
 async def stream(identity: str, resource: str, request: Request):
-    prune()
+    await prune()
     value = sessions.get(identity)
     if not value or resource not in value["resources"]:
         raise HTTPException(410, "播放地址已过期，请重新解析")
@@ -127,7 +203,26 @@ async def stream(identity: str, resource: str, request: Request):
     for name in ("Range", "If-Range"):
         if request.headers.get(name):
             headers[name] = request.headers[name]
-    http = client()
+    mark_watching()
+    if "http" not in value:
+        policy = options()
+        value["budget"] = policy.cache_mb * 1024 * 1024
+        value["http"] = client()
+        policy.configure(value["http"])
+    http = value["http"]
+    cacheable = (request.method == "GET" and "range" not in request.headers and resource in value["next"]
+                 and value["budget"] > 0)
+    if cacheable:
+        pending = value["pending"].get(resource)
+        if pending:
+            await asyncio.shield(pending)
+        key = (identity, resource)
+        if key in _cache:
+            data, mime = _cache[key]
+            _cache.move_to_end(key)
+            look_ahead(identity, value, resource)
+            return Response(data, headers={"Content-Type": mime, "Cache-Control": "private, no-store",
+                                           "X-Content-Type-Options": "nosniff"})
     upstream = None
     handed_off = False
     try:
@@ -149,22 +244,31 @@ async def stream(identity: str, resource: str, request: Request):
         if "text/html" in content_type.lower():
             raise HTTPException(502, "来源返回了网页，请重新解析或换源")
         common.update({key: upstream.headers[key] for key in ("Content-Length", "Content-Range", "Accept-Ranges", "Content-Encoding", "ETag", "Last-Modified") if key in upstream.headers})
+        cacheable = cacheable and "no-store" not in upstream.headers.get("cache-control", "").lower()
         async def chunks():
+            buffered = bytearray() if cacheable and upstream.status_code == 200 and "Content-Encoding" not in common else None
             try:
                 async for chunk in upstream.aiter_raw():
+                    if buffered is not None:
+                        if len(buffered) + len(chunk) <= MAX_SEGMENT:
+                            buffered.extend(chunk)
+                        else:
+                            buffered = None
                     yield chunk
+                if buffered and int(common.get("Content-Length", len(buffered))) == len(buffered):
+                    remember(identity, resource, bytes(buffered), content_type, value["budget"])
             finally:
                 await upstream.aclose()
-                await http.aclose()
         if request.method == "HEAD":
             return Response(status_code=upstream.status_code, headers={**common, "Content-Type": content_type})
+        if cacheable:
+            look_ahead(identity, value, resource)
         handed_off = True
         return StreamingResponse(chunks(), status_code=upstream.status_code, media_type=content_type, headers=common)
     finally:
         if not handed_off:
             if upstream:
                 await upstream.aclose()
-            await http.aclose()
 
 
 @router.head("/files/{identity}", include_in_schema=False)
@@ -177,4 +281,5 @@ def local_file(identity: str):
         path = checked_path(media.path, True)
     if path.suffix.lower() not in VIDEO_EXTENSIONS or not path.is_file():
         raise ValueError("该文件不可播放")
+    mark_watching()
     return FileResponse(path, headers={"Cache-Control": "private, no-store"})

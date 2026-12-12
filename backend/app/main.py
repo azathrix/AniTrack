@@ -21,6 +21,7 @@ from .config import settings
 from .catalog import missing_episode, work_views
 from .attention import router as attention_router
 from .db import get_setting, init_db, session, set_setting
+from .download_retry import TransferOptions, options
 from .downloaders import adapter, capabilities
 from .jobs import background_service, enqueue
 from .media import bind_identity, episode_status
@@ -60,6 +61,8 @@ async def lifespan(app):
             yield
     finally:
         await app.state.cinema.close()
+        from .playback import close_sessions
+        await close_sessions()
 
 
 app = FastAPI(title="AniTrack API", version="0.1.0", lifespan=lifespan)
@@ -1259,16 +1262,18 @@ def read_settings():
         providers = get_setting(db, "providers")
         return {"providers": {**{k: v for k, v in providers.items() if k != "secrets"},
             "configured": list(decrypt(providers.get("secrets", "")).keys())},
-            "network": get_setting(db, "network"), "naming": get_setting(db, "naming"), "storage": get_setting(db, "storage"),
+            "transfer": options(db).model_dump(), "network": get_setting(db, "network"), "naming": get_setting(db, "naming"), "storage": get_setting(db, "storage"),
             "resolver": bool(settings().resolver_url), "roots": [str(p) for p in settings().roots], "version": "0.1.0"}
 
 
 @router.put("/settings/{section}")
 def write_settings(section: str, data: dict = Body(...)):
-    if section not in {"providers", "network", "naming", "storage"}:
+    if section not in {"providers", "network", "naming", "storage", "transfer"}:
         raise ValueError("未知设置项")
     with session() as db:
         current = get_setting(db, section)
+        if section == "transfer":
+            data = TransferOptions(**{**current, **data}).model_dump()
         if section == "providers":
             credentials = decrypt(current.get("secrets", ""))
             for key in ["tmdb_token", "bangumi_token", "jellyfin_token"]:

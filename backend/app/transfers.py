@@ -10,7 +10,8 @@ from sqlalchemy import select
 
 from .db import get_setting, session, set_setting
 from .download_control import builtin, controlled, stop_state, stopped
-from .download_retry import IncompleteDownload, RETRY_DELAYS, retry_delay, wait_to_retry
+from .download_retry import RETRY_DELAYS, TRANSIENT, RetryLater, connection_limit, options, retry_delay, server_delay, wait_to_retry
+from .hls_download import FragmentFailure
 from .downloaders import adapter
 from .media import VIDEO_EXTENSIONS, episode_status, parse_name, probe
 from .models import DownloadTask, Downloader, EpisodeMapping, Job, Library, MediaFile, OrganizationPlan, Rule, Work, uid
@@ -148,39 +149,98 @@ async def dispatch_download(task_id, report):
     if stop_state(task_id):
         return stopped(task_id)
     if internal:
-        return await controlled(task_id, lambda: _download_with_retries(task_id, report))
+        return await controlled(task_id, lambda: download_with_backup(task_id, report))
     return await _dispatch_download(task_id, report)
 
 
-async def _download_with_retries(task_id, report):
+class SourceExpired(ValueError):
+    pass
+
+
+async def download_with_backup(task_id, report):
+    from .websites import switch_download_source
     try:
-        for attempt in range(len(RETRY_DELAYS) + 1):
+        return await _download_with_retries(task_id, report)
+    except (RetryLater, SourceExpired) as error:
+        if not await switch_download_source(task_id, str(error)):
+            raise
+    return await _download_with_retries(task_id, report)
+
+
+async def _download_with_retries(task_id, report):
+    token = connection_limit.set(12)
+    try:
+        policy = options()
+        fragment_attempts = {}
+        failures = 0
+        stalled = 0
+        with session() as db:
+            high_water = db.get(DownloadTask, task_id).details.get("received_bytes", 0)
+        while True:
             if stop_state(task_id):
                 return stopped(task_id)
             with session() as db:
                 task = db.get(DownloadTask, task_id)
                 task.details = {**task.details, "retry_wait": False}
             try:
-                # Resolve page URLs again, then reuse verified bytes / completed HLS fragments.
                 return await _dispatch_download(task_id, report, internal=True)
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError,
-                    httpx.HTTPStatusError, IncompleteDownload) as exc:
+            except (*TRANSIENT, FragmentFailure) as exc:
+                fragments = isinstance(exc, FragmentFailure)
+                if fragments:
+                    for name in exc.errors:
+                        fragment_attempts[name] = fragment_attempts.get(name, 0) + 1
+                    error = max(exc.errors.values(), key=lambda e: (server_delay(e),
+                        isinstance(e, httpx.HTTPStatusError) and e.response.status_code in {429, 503}))
+                    attempt = max(fragment_attempts[n] for n in exc.errors) - 1
+                    budget = policy.fragment_retries
+                else:
+                    error = exc
+                    attempt, budget = failures, len(RETRY_DELAYS)
+                status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+                if status in {429, 503}:
+                    connection_limit.set(max(1, policy.parallelism() // 2))
                 with session(immediate=True) as db:
                     task = db.get(DownloadTask, task_id)
                     if task.state in {"pausing", "paused", "cancelled"}:
                         return {"cancelled" if task.state == "cancelled" else "paused": True}
-                    delay = retry_delay(exc, attempt, refreshable=task.details.get("resource_type") == "page")
-                    if delay is None:
-                        reason = (f"下载源返回 HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError)
-                            else "下载源连接中断或响应不完整")
+                    refresh = task.details.get("resource_type") == "page"
+                    received = task.details.get("received_bytes", 0)
+                    if received > high_water:
+                        high_water, failures, stalled = received, 0, 0
+                        task.details = {**task.details, "cooldowns": 0}
+                        if not fragments:
+                            attempt = 0
+                    else:
+                        stalled += 1
+                    if not fragments:
+                        failures += 1
+                    delay = retry_delay(error, min(attempt, len(RETRY_DELAYS)-1), refreshable=refresh)
+                    if refresh and status in {404, 410}:
+                        delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS)-1)]
+                    reason = (f"下载源返回 HTTP {status}" if status else
+                              "连接超时" if isinstance(error, (httpx.TimeoutException, TimeoutError)) else "下载源连接中断或响应不完整")
+                    if fragments:
+                        reason = f"{len(exc.errors)} 个分片待补下 · {reason}"
+                    cooldown = server_delay(error)
+                    offline = policy.auto_recover and stalled > len(RETRY_DELAYS) and isinstance(
+                        error, (httpx.ConnectError, httpx.ConnectTimeout))
+                    if delay is None or attempt >= budget or cooldown > 30 or offline:
+                        temporary = status in {None, 408, 429, 500, 502, 503, 504}
+                        if policy.auto_recover and temporary and cooldown <= 86400:
+                            cooldowns = task.details.get("cooldowns", 0)
+                            seconds = max(cooldown, min(900, 60 * 2 ** min(cooldowns, 4)))
+                            raise RetryLater(reason, seconds, cooldowns) from exc
+                        if refresh and status in {401, 403, 404, 410}:
+                            raise SourceExpired(reason + "，请检查来源") from exc
                         raise ValueError(f"{reason}，已保留下载进度；可重试或更换来源") from exc
-                    phase = f"连接中断，{delay} 秒后重连（{attempt + 1}/{len(RETRY_DELAYS)}）"
+                    phase = f"{reason}，{delay} 秒后重连（{attempt + 1}/{budget}）"
                     task.state, task.speed, task.eta = "downloading", 0, None
                     task.details = {**task.details, "retry_wait": True, "phase": phase}
                     amount = task.progress
                 report(amount, phase)
                 await wait_to_retry(delay)
     finally:
+        connection_limit.reset(token)
         with session() as db:
             task = db.get(DownloadTask, task_id)
             task.details = {**task.details, "retry_wait": False}
@@ -242,7 +302,7 @@ async def _dispatch_download(task_id, report, internal=False):
                 uri = matches[0]["url"]
             resolved = await asyncio.wait_for(resolve_media(uri, headers), timeout=120)
         except TimeoutError as exc:
-            raise ValueError("播放地址解析超时，请重试或更换来源") from exc
+            raise httpx.ReadTimeout("播放地址解析超时") from exc
         with session() as db:
             if db.get(DownloadTask, task_id).state == "cancelled":
                 return {"cancelled": True}
@@ -419,10 +479,18 @@ async def download_hls(task_id, uri, headers, report):
         raise ValueError("下载缓存目录不能是符号链接")
     if not target.exists():
         update = transfer_progress(task_id, report)
+        last_completed = -1
+
         def fragments(received, completed, total, transferred):
-            update(received, 0, transferred, "下载中", fragments=(completed, total), force=completed == total)
+            nonlocal last_completed
+            force = completed != last_completed and completed in {2, total}
+            last_completed = completed
+            update(received, 0, transferred, "下载中", fragments=(completed, total), force=force)
         try:
             playlist = await prepare_hls(uri, headers, cache, fragments)
+        except FragmentFailure as exc:
+            update(exc.received, 0, exc.received, "等待补下", fragments=(last_completed, exc.total), force=True)
+            raise
         except OSError as exc:
             raise ValueError(f"无法写入下载目录，请检查挂载、权限和空间：{exc}") from exc
         with session() as db:

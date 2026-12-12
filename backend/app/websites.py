@@ -210,6 +210,57 @@ def alternatives(db, sub):
             and any(source.get(k) != sub.binding.get(k) for k in ("rule_id", "source", "road"))]
 
 
+def download_backup(db, task):
+    selection = task.details.get("source_selection")
+    if not selection or task.episode is None or task.state in {"paused", "pausing", "cancelled"}:
+        return None
+    candidates = db.scalars(select(Subscription).filter_by(work_id=task.work_id, season=task.season,
+        library_id=task.library_id, kind="kazumi", enabled=True))
+    for sub in candidates:
+        if (sub.binding.get("rule_id") != task.details.get("rule_id")
+                or any(sub.binding.get(k) != selection.get(k) for k in ("source", "road"))):
+            continue
+        backup = get_setting(db, "backup_source:" + sub.id)
+        if backup.get("primary") == sub.binding and backup.get("source") in alternatives(db, sub):
+            return backup
+    return None
+
+
+async def switch_download_source(task_id, reason):
+    from .resources import resource_key
+    from .transfers import reset_source
+    with session() as db:
+        task = db.get(DownloadTask, task_id)
+        backup = download_backup(db, task)
+        if not backup:
+            return False
+        data = WebsiteInput(**backup["source"])
+        episode, original = task.episode, task.uri
+    try:
+        snapshot = await website_snapshot(data)
+    except (ValueError, OSError, httpx.HTTPError):
+        return False
+    valid = [e for e in snapshot["entries"] if e["state"] == "missing"]
+    matches = [e for e in valid if e["episode"] == episode]
+    if snapshot.get("unconfirmed") or len(matches) != 1 or not any(
+            {"episode": e["episode"], "url": e["url"]} in backup["anchors"] for e in valid):
+        return False
+    entry = matches[0]
+    key = resource_key(entry["url"])
+    with session(immediate=True) as db:
+        task = db.get(DownloadTask, task_id)
+        if (task.uri != original or task.episode != episode or download_backup(db, task) != backup
+                or db.scalar(select(DownloadTask.id).filter_by(resource_key=key))):
+            return False
+        task.error = reason
+        reset_source(task)
+        task.uri, task.resource_key, task.error = entry["url"], key, ""
+        task.details = {**task.details, "rule_id": data.rule_id, "resource_type": "page",
+            "source_selection": {"source": data.source, "road": data.road, "road_name": snapshot["road_name"],
+                "episode_id": entry.get("source_id", ""), "title": entry["title"]}}
+    return True
+
+
 async def check_website(identity):
     with session() as db:
         item = db.get(Subscription, identity)

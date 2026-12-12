@@ -20,3 +20,21 @@ test("自动重连保留进度并显示暂停取消入口", async ({ page }, inf
   expect(await row.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
   await page.screenshot({ path: `test-results/${info.project.name}-download-retry.png`, fullPage: true });
 });
+
+test("限流等待时保留分片计数并显示自动恢复时间", async ({ page }, info) => {
+  await authenticate(page);
+  await page.route("**/api/v1/downloads?*", route => route.fulfill({ json: [{
+    id: "cooldown", title: "限流测试 · 第 2 集", work_id: "cooldown-work", work_title: "限流测试",
+    season: 1, episode: 2, state: "queued", progress: 0.5, speed: 0, eta: null, error: "",
+    actions: ["pause", "cancel"], details: { builtin: true, engine: "ffmpeg", received_bytes: 450000000,
+      fragments_done: 110, fragments_total: 209, retry_at: new Date(Date.now() + 180000).toISOString(),
+      phase: "1 个分片待补下 · 下载源返回 HTTP 429" },
+  }] }));
+  await page.goto("/downloads");
+  const row = page.locator(".download-row").filter({ hasText: "限流测试 · 第 2 集" });
+  await expect(row.getByRole("status")).toHaveText(/HTTP 429.*自动恢复/);
+  await expect(row.locator(".download-numbers")).toContainText("110/209 片");
+  await expect(row.getByRole("button", { name: "暂停下载" })).toBeEnabled();
+  expect(await row.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+  await page.screenshot({ path: `test-results/${info.project.name}-cooldown.png`, fullPage: true });
+});

@@ -84,6 +84,13 @@ test("独立播放页搜索 HTTP / HLS、刷新选集与返回，不创建下载
   const video = await plays(page);
   await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 9; });
   await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(9.1);
+  const refreshed = page.waitForResponse(r => r.url().endsWith("/playback/resolve"));
+  await video.evaluate((v: HTMLVideoElement) => {
+    Object.defineProperty(v, "error", { configurable: true, value: { code: 2 } });
+    v.dispatchEvent(new Event("error"));
+  });
+  expect((await refreshed).ok()).toBeTruthy();
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThanOrEqual(9);
   await page.getByRole("button", { name: "第2集", exact: true }).click();
   await plays(page);
   await page.reload();

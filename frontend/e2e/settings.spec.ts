@@ -147,3 +147,18 @@ test("删除下载器路径映射并保存后重新打开", async ({ page }, inf
   expect(saved.options.save_path).toBe("/downloads");
   expect(saved.credentials_configured).toBe(true);
 });
+
+test("下载并发设置可保存并校验范围", async ({ page }) => {
+  await settingsPage(page);
+  const open = () => page.getByRole("button", { name: "命名与网络" }).click();
+  await open();
+  const connections = page.getByLabel("单集并发连接");
+  await connections.fill("13");
+  expect(await connections.evaluate((input: HTMLInputElement) => input.validity.rangeOverflow)).toBe(true);
+  await connections.fill("4");
+  await page.getByRole("button", { name: "保存下载与播放设置" }).click();
+  await expect(page.getByText("下载与播放设置已保存")).toBeVisible();
+  await page.reload();
+  await open();
+  await expect(connections).toHaveValue("4");
+});

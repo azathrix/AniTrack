@@ -142,3 +142,20 @@ def test_resume_follow_sets_new_daily_schedule_and_does_not_backfill(client, med
     result = next(item for item in client.get("/api/v1/subscriptions").json() if item["id"] == first["id"])
     assert result["enabled"] and not result["cancelled"] and not result["completed"]
     assert client.get("/api/v1/downloads").json() == []
+
+
+def test_vod_prefetch_cache_and_close(client):
+    result = playback.new_session({"url": "https://cdn.test/v.m3u8", "type": "hls"})
+    identity = result["session_id"]
+    with respx.mock() as mock:
+        mock.get("https://cdn.test/v.m3u8").respond(200, text="#EXTM3U\n#EXTINF:4,\na.ts\n#EXTINF:4,\nb.ts\n#EXT-X-ENDLIST")
+        a = mock.get("https://cdn.test/a.ts").respond(200, stream=httpx.ByteStream(b"one"))
+        b = mock.get("https://cdn.test/b.ts").respond(200, stream=httpx.ByteStream(b"two"))
+        first, second = [x for x in client.get(result["url"]).text.splitlines() if x.startswith("/")]
+        assert client.get(first).content == b"one"
+        assert client.get(first).content == b"one" and b.called
+        assert client.get(second).content == b"two"
+        assert a.call_count == b.call_count == 1
+        http = playback.sessions[identity]["http"]
+        assert client.post(f"/api/v1/playback/sessions/{identity}/close").is_success
+        assert http.is_closed and not any(key[0] == identity for key in playback._cache)

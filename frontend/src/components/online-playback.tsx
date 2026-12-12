@@ -164,6 +164,34 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
     });
     return matches.length === 1 ? matches[0].index : undefined;
   }
+  const recovery = useRef({ key: "", attempts: 0 });
+  function recoverPlayback(message: string, network = false) {
+    if (mode !== "website" || !selected || !navigator.onLine || !network) {
+      setError(message);
+      return;
+    }
+    const key = JSON.stringify([source?.rule_id, source?.source, selected.local_season, selected.local_episode ?? selected.url]);
+    if (recovery.current.key !== key) recovery.current = { key, attempts: 0 };
+    const attempt = recovery.current.attempts++;
+    if (attempt === 0) {
+      transfer.current = clock.current;
+      setRetry(value => value + 1);
+      return;
+    }
+    if (attempt === 1 && selected.local_season != null && selected.local_episode != null) {
+      const alternate = roads.data?.findIndex((item, index) => index !== road &&
+        item.episodes.filter((entry: Row) => entry.local_season === selected.local_season &&
+          entry.local_episode === selected.local_episode).length === 1 &&
+        item.episodes.some((entry: Row) => entry.local_season === selected.local_season &&
+          entry.local_episode === selected.local_episode && entry.url !== selected.url));
+      if (alternate != null && alternate >= 0) {
+        preserveEpisode();
+        setRoad(alternate);
+        return;
+      }
+    }
+    setError(message);
+  }
   const previousEpisode = neighbor(-1), nextEpisode = neighbor(1);
   return <main className="watch-page">
     <header className="watch-header">
@@ -180,7 +208,7 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
             onFinish={nextEpisode == null ? undefined : ()=>choose(nextEpisode)}
             initialGeneration={lastGeneration.current} onRegistered={id => { lastGeneration.current = id; }}
             selection={{ mode, source, season, road, episodeKey: selected?.id || selected?.url || episodeKey, page,
-              work_id: workId, subject: work.subject, title, poster: detail.data?.poster || source?.poster || work.poster || "", kind: detail.data?.kind || source?.kind || work.kind || "", episode_title: selected?.title || "" }} onError={setError} /> : <div className="playback-placeholder" role="status">{resolving ? "解析中…" : error ? "暂时无法播放" : "等待选集"}</div>}
+              work_id: workId, subject: work.subject, title, poster: detail.data?.poster || source?.poster || work.poster || "", kind: detail.data?.kind || source?.kind || work.kind || "", episode_title: selected?.title || "" }} onError={recoverPlayback} /> : <div className="playback-placeholder" role="status">{resolving ? "解析中…" : error ? "暂时无法播放" : "等待选集"}</div>}
         </div>
         {error && <div className="playback-error" role="alert"><span>{error}</span><Button variant="outline" size="sm" onClick={() => setRetry(value => value + 1)}>重试</Button></div>}
         <div className="watch-now"><div><h2>{selected?.title || "播放"}</h2>{mode === "website" && source?.rule_name && <span>{source.rule_name}</span>}</div>
