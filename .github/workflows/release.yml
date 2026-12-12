@@ -17,6 +17,7 @@ jobs:
       tag: ${{ steps.target.outputs.tag }}
       sha: ${{ steps.target.outputs.sha }}
       released: ${{ steps.target.outputs.released }}
+      images_ready: ${{ steps.target.outputs.images_ready }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,11 +41,16 @@ jobs:
           if gh release view "$tag" --json isDraft --jq '.isDraft' | grep -qx false; then
             echo "released=true" >> "$GITHUB_OUTPUT"
           fi
+          if docker buildx imagetools inspect "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/anitrack:${tag#v}" >/dev/null &&
+             docker buildx imagetools inspect "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/anitrack-resolver:${tag#v}" >/dev/null; then
+            echo "images_ready=true" >> "$GITHUB_OUTPUT"
+          fi
   windows:
     needs: target
     if: needs.target.outputs.released != 'true'
     env:
       RELEASE_TAG: ${{ needs.target.outputs.tag }}
+      PYTHONUTF8: '1'
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -87,8 +93,23 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node node_modules/electron/install.js
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          npx --no-install electron-builder --win --x64 --publish never
-      - run: python desktop/smoke.py
+          npx --no-install electron-builder --win --x64 --dir --publish never
+      - name: Verify the packaged desktop before compressing
+        run: |
+          # Use a long, canonical temp path for the folder permission round trip.
+          $tempRoot = New-Item -Type Directory -Path .artifacts/smoke-temp -Force
+          $env:TEMP = $env:TMP = $tempRoot.FullName
+          python desktop/smoke.py 2>&1 | Tee-Object -FilePath .artifacts/smoke.log
+          if ($LASTEXITCODE) {
+            $diagnostics = Get-Content .artifacts/smoke.log | Where-Object {
+              $_ -match '^\{|^AssertionError|^.*Error:|^Desktop startup failed|^  File .*smoke.py'
+            } | Select-Object -Last 8
+            Write-Output "::error::Desktop smoke test failed. $($diagnostics -join ' | ')"
+            exit 1
+          }
+      - name: Create installer and ZIP from tested files
+        working-directory: desktop
+        run: npx --no-install electron-builder --win --x64 --prepackaged ../.artifacts/release/win-unpacked --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -100,6 +121,7 @@ jobs:
           compression-level: 0
   images:
     needs: target
+    if: needs.target.outputs.images_ready != 'true'
     uses: ./.github/workflows/publish-images.yml
     with:
       revision: ${{ needs.target.outputs.sha }}
