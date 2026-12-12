@@ -69,7 +69,8 @@ test("首次设置、媒体扫描、海报库与整理预览", async ({ page }, 
   });
   await page.getByRole("heading", { name: "星河日记", exact: true }).click();
   const detail = page.getByRole("dialog");
-  await expect(detail.getByText("TMDB 9990001")).toBeVisible();
+  await detail.getByRole("button", { name: "元数据", exact: true }).click();
+  await expect(detail.getByText("TMDB 作品 9990001", { exact: true })).toBeVisible();
   await detail.getByRole("button", { name: /^文件/ }).click();
   await expect(detail.getByText(/星河日记.*S01E01.*mkv/)).toBeVisible();
   await detail.getByRole("button", { name: "更多", exact: true }).click();
@@ -331,6 +332,10 @@ test("补全搜索、订阅预览与断连后的重试", async ({ page }, info) 
     request.url().endsWith("/api/v1/downloads") && request.method() === "POST");
   await download.getByRole("button", { name: "开始下载" }).click();
   expect((await submittedDownload).postDataJSON()).toMatchObject({ origin: "resource", season: 1, episode: 2 });
+  const detail = page.getByRole("dialog", { name: "作品详情", exact: true });
+  await expect(detail).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(1);
+  await detail.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.goto("/downloads");
   await expect(
