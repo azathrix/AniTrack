@@ -2,26 +2,37 @@ name: Website
 on:
   push:
     branches: [main]
+    paths: ['site/**', 'frontend/public/anitrack-icon.png', '.github/workflows/pages.yml']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
   pages: write
-  id-token: write
 concurrency:
-  group: pages
+  group: website-source
   cancel-in-progress: false
 jobs:
   publish:
     runs-on: ubuntu-24.04
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - run: python3 site/build.py
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
         with:
-          path: .artifacts/site
-      - id: deploy
-        uses: actions/deploy-pages@v4
+          persist-credentials: false
+      - run: python3 site/build.py
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: public
+      - name: Update static files on the configured Pages branch
+        working-directory: public
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp ../.artifacts/site/{.nojekyll,index.html,style.css,anitrack-icon.png} .
+          git add -- .nojekyll index.html style.css anitrack-icon.png
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "更新官网 ${GITHUB_SHA::7}"
+            git push origin HEAD:gh-pages
+          fi
+          # Actions pushes alone do not trigger a branch-based Pages rebuild.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
