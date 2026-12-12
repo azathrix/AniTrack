@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>AniTrack · 追番与媒体库管理</title>
+    <meta
+      name="description"
+      content="在 Windows 上直接观看和下载，或让 NAS 自动追踪更新、整理媒体库。"
+    />
+    <link rel="icon" href="./anitrack-icon.png" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <nav>
+        <a class="brand" href="#home"
+          ><img
+            src="./anitrack-icon.png"
+            width="40"
+            height="40"
+            alt=""
+          />Ani<span>Track</span></a
+        >
+        <div class="links">
+          <a href="#download">下载与部署</a><a href="#roadmap">版本计划</a
+          ><a href="https://github.com/azathrix/AniTrack" class="git"
+            >GitHub ↗</a
+          >
+        </div>
+      </nav>
+    </header>
+    <main id="home">
+      <section class="hero">
+        <div class="intro">
+          <a
+            class="edition"
+            href="https://github.com/azathrix/AniTrack/releases/latest"
+            ><i></i> v0.2.0 · Windows 与 Docker 版 <b>↗</b></a
+          >
+          <h1>追到哪一集，<br /><em>AniTrack</em> 都记得。</h1>
+          <p>
+            发现新剧、追踪更新、下载归档，集中管理你的剧集与电影。下次打开，从上次停下的那一秒继续。
+          </p>
+          <div class="actions">
+            <a
+              class="button"
+              href="https://github.com/azathrix/AniTrack/releases/latest/download/AniTrack-Setup.exe"
+              ><svg viewBox="0 0 20 20" aria-hidden="true">
+                <path
+                  d="M1 3l8-1v7H1zm9-1 9-1v8h-9zM1 10h8v8l-8-1zm9 0h9v9l-9-1z"
+                  fill="currentColor"
+                /></svg
+              >下载 Windows 版</a
+            ><a class="button secondary" href="#docker">部署到 NAS <b>↓</b></a>
+          </div>
+        </div>
+        <div class="art" aria-hidden="true">
+          <div class="orbit"></div>
+          <img src="./anitrack-icon.png" alt="" /><span
+            class="star"
+            >✦</span
+          ><span class="star small">✦</span>
+          <div class="chip follow"><strong>✓</strong> 新集已归档</div>
+          <div class="chip resume">
+            <strong>▶</strong>
+            <div>
+              第 08 集 <small>16:24</small>
+              <div class="line"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="download">
+        <div class="section-title">
+          <span>01 / GET STARTED</span>
+          <h2>选择你的使用方式</h2>
+        </div>
+        <div class="grid">
+          <article>
+            <div class="label">WINDOWS · x64</div>
+            <h3>桌面客户端</h3>
+            <p>一台电脑就能用。安装后直接打开，无需创建账号或安装 Docker。</p>
+            <ul>
+              <li>选择本机文件夹，建立自己的媒体库</li>
+              <li>关闭窗口后驻留托盘，继续下载与追番</li>
+              <li>在系统维护中检查更新，下载后校验文件</li>
+            </ul>
+            <div class="inline">
+              <a
+                class="button"
+                href="https://github.com/azathrix/AniTrack/releases/latest/download/AniTrack-Setup.exe"
+                >下载安装包 ↓</a
+              ><a
+                href="https://github.com/azathrix/AniTrack/releases/latest/download/AniTrack-Portable.zip"
+                >免安装 ZIP ↓</a
+              >
+            </div>
+          </article>
+          <article id="docker">
+            <div class="label">DOCKER · AMD64 / ARM64</div>
+            <h3>NAS 服务器</h3>
+            <p>让常开的设备跟进更新，电脑和手机都可以通过浏览器访问。</p>
+            <div class="terminal">
+              <div>TERMINAL<button id="copy">复制命令</button></div>
+              <pre id="commands">
+docker compose pull
+docker compose up -d</pre>
+            </div>
+            <p class="hint">
+              先下载并配置 Compose 文件，再在文件所在目录执行。
+            </p>
+            <div class="inline">
+              <a
+                class="button secondary"
+                href="https://github.com/azathrix/AniTrack/releases/latest/download/compose.yaml"
+                >下载 Compose ↓</a
+              ><a
+                href="https://github.com/azathrix/AniTrack/blob/main/docs/releases.md#docker"
+                >部署说明 ↗</a
+              >
+            </div>
+          </article>
+        </div>
+      </section>
+      <section id="roadmap">
+        <div class="section-title">
+          <span>02 / ROADMAP</span>
+          <h2>两个版本，一起更新</h2>
+        </div>
+        <div class="timeline">
+          <div>
+            <b>v0.2.0</b>
+            <h4>双版本首发</h4>
+            <p>
+              桌面免登录、断线续传、播放缓存与版本检查。服务器保留独立认证。
+            </p>
+          </div>
+          <div>
+            <b>计划 · v0.3</b>
+            <h4>播放与媒体管理</h4>
+            <p>
+              客户端计划接入外部播放器，服务器计划增加片源健康统计和下载诊断。
+            </p>
+          </div>
+          <div>
+            <b>后续探索</b>
+            <h4>跨设备续看</h4>
+            <p>计划让客户端连接自有 NAS，在设备之间同步追番列表和播放进度。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <div>AniTrack <span>·</span> 仅管理你有权访问的媒体</div>
+      <div class="links">
+        <a href="https://github.com/azathrix/AniTrack/releases">发布记录</a
+        ><a href="https://github.com/azathrix/AniTrack/issues">反馈问题 ↗</a>
+      </div>
+    </footer>
+    <script>
+      const copy = document.querySelector("#copy"),
+        commands = document.querySelector("#commands");
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(commands.textContent);
+          copy.textContent = "已复制";
+        } catch {
+          window.getSelection().selectAllChildren(commands);
+          copy.textContent = "已选中，请复制";
+        }
+        setTimeout(() => (copy.textContent = "复制命令"), 2500);
+      };
+    </script>
+  </body>
+</html>
