@@ -35,9 +35,13 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
         title = f"月光列车-{scope}"
         (movies / f"{title}.mkv").write_bytes(b"MOVIE TEST FIXTURE - NOT PLAYABLE VIDEO")
         (movies / f"{title}.nfo").write_text(f'<movie><title>{title}</title><year>2026</year><uniqueid type="tmdb">{9990100 + index}</uniqueid></movie>', encoding="utf-8")
+    season_metadata = {}
+
     class FixtureMetadata:
         """Only this disposable test process replaces the upstream metadata adapter."""
         async def detail(self, identity, kind="tv"):
+            if str(identity) in season_metadata:
+                return season_metadata[str(identity)]
             if str(identity).startswith("88"):
                 return {"provider": "tmdb", "external_id": str(identity), "external_ids": {"tmdb": str(identity)},
                     "kind": kind, "title": f"影视录入-{identity}", "year": 2026, "poster": "", "seasons": [], "episodes": []}
@@ -94,10 +98,11 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
         suffix = ("1" if scope.startswith("desktop") else "2") + ("1" if scope.endswith("-parts") else "2" if scope.endswith("-cross") else "")
         first, second = "771" + suffix, "772" + suffix
         with session() as db:
-            work = save_metadata(db, {"provider": "tmdb", "external_id": "773" + suffix,
+            season_metadata["773" + suffix] = {"provider": "tmdb", "external_id": "773" + suffix,
                 "external_ids": {"tmdb": "773" + suffix}, "kind": "tv", "title": f"季度身份-{scope}",
                 "seasons": [{"number": n, "title": f"第 {n} 季", "external_ids": {"tmdb": f"774{suffix}{n}"}} for n in (1, 2)],
-                "episodes": [{"season": n, "number": 1, "title": f"第 {n} 季开篇"} for n in (1, 2)]})
+                "episodes": [{"season": n, "number": 1, "title": f"第 {n} 季开篇"} for n in (1, 2)]}
+            work = save_metadata(db, season_metadata["773" + suffix])
             save_metadata(db, {"provider": "bangumi", "external_id": first, "external_ids": {"bangumi": first},
                 "kind": "tv", "title": "第一季", "source_episodes": [],
                 "related": [{"provider": "bangumi", "external_id": second, "relation": "续集"}]}, work.id, target_season=1)

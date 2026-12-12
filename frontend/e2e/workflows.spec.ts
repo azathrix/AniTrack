@@ -328,21 +328,36 @@ test("补全搜索、订阅预览与断连后的重试", async ({ page }, info) 
     .getByLabel("下载器", { exact: true })
     .selectOption(downloader.id);
   await expect(download.getByText("完成后自动归档", { exact: true })).toBeVisible();
-  const submittedDownload = page.waitForRequest((request) =>
-    request.url().endsWith("/api/v1/downloads") && request.method() === "POST");
+  const submittedDownload = page.waitForResponse((response) =>
+    response.url().endsWith("/api/v1/downloads") && response.request().method() === "POST");
   await download.getByRole("button", { name: "开始下载" }).click();
-  expect((await submittedDownload).postDataJSON()).toMatchObject({ origin: "resource", season: 1, episode: 2 });
+  const response = await submittedDownload;
+  expect(response.request().postDataJSON()).toMatchObject({ origin: "resource", season: 1, episode: 2 });
+  expect(response.ok()).toBeTruthy();
+  const task = await response.json();
   const detail = page.getByRole("dialog", { name: "作品详情", exact: true });
   await expect(detail).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(1);
   await detail.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.goto("/downloads");
-  await expect(
-    page.locator(".download-row").filter({ hasText: "星河日记 - 02 [1080p]" }).getByText("失败", { exact: true }),
-  ).toBeVisible({ timeout: 25000 });
-  await page.locator(".download-row").filter({ hasText: "星河日记 - 02 [1080p]" }).getByRole("button", { name: "重试", exact: true }).click();
-  await expect(
-    page.locator(".download-row").filter({ hasText: "星河日记 - 02 [1080p]" }).getByText("失败", { exact: true }),
-  ).toBeVisible({ timeout: 25000 });
+  const row = page.locator(".download-row").filter({ hasText: "星河日记 - 02 [1080p]" });
+  await expect(page.locator(".task-work-group").first()).toBeVisible();
+  // 重用已有任务时创建时间不变，作品可能已经排到后面的分页。
+  const pages = page.locator(".task-groups > nav");
+  const next = pages.getByRole("button", { name: "下一页", exact: true });
+  while (!(await row.count()) && await next.count() && await next.isEnabled()) {
+    const previous = await pages.textContent();
+    await next.click();
+    await expect(pages).not.toHaveText(previous!);
+  }
+  const failed = row.getByText("失败", { exact: true });
+  await expect(failed).toBeVisible({ timeout: 25000 });
+  const retry = page.waitForResponse((result) =>
+    result.url().endsWith(`/api/v1/downloads/${task.id}/action`) && result.request().method() === "POST");
+  await row.getByRole("button", { name: "重试", exact: true }).click();
+  const retried = await retry;
+  expect(retried.request().postDataJSON()).toMatchObject({ action: "retry" });
+  expect(retried.ok()).toBeTruthy();
+  await expect(failed).toBeVisible({ timeout: 25000 });
 });
