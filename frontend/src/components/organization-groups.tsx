@@ -228,6 +228,10 @@ export function OrganizationGroups({
                                       <small className="muted">
                                         {!["queued", "running"].includes(file.attention_state) && file.attention_reason}
                                       </small>
+                                      {file.attention_state === "running" && file.organization_activity && <small className="organization-activity">
+                                        {file.organization_activity.phase}
+                                        {file.organization_activity.total_bytes > 0 && ` · ${bytes(file.organization_activity.completed_bytes)} / ${bytes(file.organization_activity.total_bytes)}（${Math.min(100, Math.round(file.organization_activity.completed_bytes / file.organization_activity.total_bytes * 100))}%）`}
+                                      </small>}
                                     </td>
                                     <td>
                                       {file.kind === "movie"

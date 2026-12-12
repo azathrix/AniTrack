@@ -10,6 +10,129 @@ async function playing(page: Page) {
   return video;
 }
 
+test("本地影视规则默认安装、统一启停与仓库展示", async ({ page }, info) => {
+  await authenticate(page);
+  await page.goto("/settings?section=sources");
+  const panel = page.locator(".settings-panel").filter({ has: page.getByRole("heading", { name: "规则", exact: true }) });
+  await panel.getByRole("button", { name: "影视", exact: true }).click();
+  const rules = await (await page.request.get("/api/v1/rules")).json();
+  const defaults = rules.filter((r: any) => r.document.catalog_id?.startsWith("vod/"));
+  expect(defaults).toHaveLength(4);
+  expect(defaults.every((r: any) => r.enabled)).toBe(true);
+  await panel.getByLabel("搜索已安装规则").fill("魔都");
+  const row = panel.locator(".rule-item").filter({ hasText: "魔都" });
+  await row.getByLabel("启用", { exact: true }).click();
+  await expect(row.getByLabel("启用", { exact: true })).not.toBeChecked();
+  await page.reload();
+  await page.getByLabel("搜索已安装规则").fill("魔都");
+  await expect(row.getByLabel("启用", { exact: true })).not.toBeChecked();
+  await row.getByLabel("启用", { exact: true }).click();
+  await expect(row.getByLabel("启用", { exact: true })).toBeChecked();
+  await panel.getByRole("button", { name: "规则仓库", exact: true }).click();
+  const catalog = page.getByRole("dialog");
+  await expect(catalog.locator(".catalog-card")).toHaveCount(4);
+  await expect(catalog.getByRole("button", { name: "已安装", exact: true })).toHaveCount(4);
+  await expect(catalog.getByRole("button", { name: "刷新", exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: `test-results/${info.project.name}-bundled-rules.png`, fullPage: true });
+});
+
+test("影视来源测试、保存、导入、搜索分页与选集续播", async ({ page }, info) => {
+  await authenticate(page);
+  let searches = 0;
+  page.on("request", request => { if (request.method() === "POST" && request.url().endsWith("/api/v1/resources/search")) searches++; });
+  const scope = `${info.project.name}-${Date.now()}`, name = `采集-${scope}`;
+  // Prepare a locally generated playable HLS/MP4 sample, not a mocked video element.
+  expect((await page.request.post(`/fixtures/playback/vod-${scope}`)).ok()).toBeTruthy();
+  const workCount = (await (await page.request.get("/api/v1/works")).json()).length;
+  await page.goto("/settings?section=sources");
+  const panel = page.locator(".settings-panel").filter({ has: page.getByRole("heading", { name: "规则", exact: true }) });
+  await expect(page.getByRole("heading", { name: "影视来源", exact: true })).toHaveCount(0);
+  await panel.getByRole("button", { name: "自定义安装", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("规则 JSON", { exact: true }).fill(JSON.stringify({ provider: "maccms", name,
+    baseURL: `http://127.0.0.1:8099/fixtures/vod/${scope}`, referer: "http://127.0.0.1:8099/fixtures/play-page/vod" }));
+  await dialog.getByRole("button", { name: "测试连接", exact: true }).click();
+  await expect(dialog.getByText("连接成功 · 22 个测试结果")).toBeVisible();
+  const notSaved = await (await page.request.get("/api/v1/rules")).json();
+  expect(notSaved.some((r: any) => r.name === name)).toBe(false);
+  await dialog.getByRole("button", { name: "校验并保存", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  await page.getByLabel("搜索已安装规则").fill(name);
+  await expect(panel.getByRole("heading", { name: new RegExp(name) })).toBeVisible();
+  await panel.getByRole("button", { name: "自定义安装", exact: true }).click();
+  await dialog.getByLabel("规则 JSON", { exact: true }).fill(JSON.stringify({ sites: [
+    { name, type: 1, api: `http://127.0.0.1:8099/fixtures/vod/${scope}/` },
+    { name: "脚本", type: 3, api: "https://example.invalid/spider.js" },
+    { name: `故障-${scope}`, type: 1, api: `http://127.0.0.1:8099/fixtures/no-vod-${scope}` },
+  ] }));
+  await dialog.getByRole("button", { name: "校验并保存", exact: true }).click();
+  await expect(dialog.getByText("已导入 1 · 已存在 1 · 跳过 1")).toBeVisible();
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.goto("/discover");
+  await page.getByRole("button", { name: "影视", exact: true }).click();
+  await expect(page).toHaveURL(/\/discover\?tab=cinema/);
+  await expect(page.locator(".sidebar").getByRole("link", { name: "影视", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "来源设置", exact: true })).toHaveCount(0);
+  await expect(page.locator(".work-card").first()).toBeVisible();
+  await expect(page.locator(".inline-search")).toHaveCount(1);
+  expect(searches).toBe(0);
+  await page.getByLabel("搜索来源").fill("固定样例");
+  await page.getByRole("button", { name: "搜索", exact: true }).click();
+  const group = page.locator(".source-section").filter({ has: page.getByRole("heading", { name, exact: true }) });
+  await expect(group.locator(".source-card")).toHaveCount(20);
+  await group.getByRole("button", { name: "下一页", exact: true }).click();
+  await expect(group.locator(".source-card")).toHaveCount(2);
+  await page.getByRole("button", { name: "电影", exact: true }).click();
+  await expect(group.locator(".source-card")).toHaveCount(11);
+  await page.getByRole("button", { name: "剧集", exact: true }).click();
+  await expect(group.locator(".source-card")).toHaveCount(11);
+  const failure = page.locator(".source-section").filter({ has: page.getByRole("heading", { name: `故障-${scope}`, exact: true }) });
+  await expect(failure.locator(".source-error")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: `test-results/${info.project.name}-cinema.png`, fullPage: true });
+  await group.locator(".source-card").first().click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(page).toHaveURL(/\/discover\/search\?/);
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
+  await group.locator(".source-card").first().focus();
+  const beforePlayScroll = await page.evaluate(() => window.scrollY);
+  await group.getByRole("button", { name: "播放", exact: true }).first().click();
+  await expect(page).toHaveURL(/\/watch\?/);
+  await playing(page);
+  await expect(page.getByRole("button", { name: "第02集", exact: true })).toHaveAttribute("aria-current", "true");
+  await page.getByRole("button", { name: "第01集", exact: true }).click();
+  const video = await playing(page);
+  await video.evaluate((v: HTMLVideoElement) => { v.pause(); v.currentTime = 6; });
+  const context = new URL(page.url()).searchParams.get("context")!;
+  const progressUrl = `/api/v1/playback/progress?context=${encodeURIComponent(context)}`;
+  await expect.poll(async () => (await (await page.request.get(progressUrl)).json())?.position).toBeGreaterThanOrEqual(6);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "第01集", exact: true })).toHaveAttribute("aria-current", "true");
+  await expect.poll(() => page.locator("video").evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThanOrEqual(6);
+  const saved = await (await page.request.get(progressUrl)).json();
+  expect(saved.selection.poster).toContain("/fixtures/vod-poster");
+  expect(saved.selection.kind).toBe("tv");
+  expect((await (await page.request.get("/api/v1/works")).json()).length).toBe(workCount);
+  await page.getByRole("button", { name: "返回", exact: true }).click();
+  await expect(page).toHaveURL(/\/discover\/search\?tab=cinema&q=/);
+  await expect(page.getByLabel("搜索来源")).toHaveValue("固定样例");
+  await expect(page.getByRole("button", { name: "剧集", exact: true })).toHaveClass("active");
+  await expect(group.locator(".source-card")).toHaveCount(11);
+  expect(searches).toBe(1);
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeCloseTo(beforePlayScroll, -1);
+  await page.reload();
+  await expect(group.locator(".source-card")).toHaveCount(11);
+  expect(searches).toBe(1);
+  await expect(page.getByLabel("搜索来源")).toHaveValue("固定样例");
+  await page.goto(`/cinema?q=${encodeURIComponent("固定样例")}`);
+  await expect(page).toHaveURL(/\/discover\/search\?.*tab=cinema/);
+  await expect(page.getByLabel("搜索来源")).toHaveValue("固定样例");
+  await page.getByRole("button", { name: "搜索", exact: true }).click();
+  await expect.poll(() => searches).toBe(2);
+  await expect(group.locator(".source-card")).toHaveCount(11);
+});
+
 test("影视录入、电影下载与剧集选集自动归档", async ({ page }, info) => {
   test.setTimeout(90000);
   await authenticate(page);

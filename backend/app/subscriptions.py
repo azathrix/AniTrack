@@ -103,6 +103,9 @@ async def check_subscription(identity, report):
         subscription = db.get(Subscription, identity)
         if not subscription or not subscription.enabled:
             return {"added": added, "errors": errors}
+        from .db import get_setting, set_setting
+        if get_setting(db, "tracking:" + identity).get("error"):
+            set_setting(db, "tracking:" + identity, {})
         subscription.last_checked = now()
         advance_schedule(subscription)
         subscription.last_result = f"新增 {added} 个下载" + ("；" + "；".join(errors) if errors else "")

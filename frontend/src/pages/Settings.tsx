@@ -1,3 +1,4 @@
+import { SystemSettings } from "../components/system-settings";
 import { useEffect, useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
@@ -7,7 +8,6 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
-  Globe,
   HardDrive,
   Image,
   Link2,
@@ -24,6 +24,7 @@ import { api, post, put, type Row } from "../api";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
 import { RuleCatalog } from "../components/rule-catalog";
+import { Pagination } from "../components/pagination";
 import { UpscaleSettings } from "../components/upscale";
 import {
   Badge,
@@ -42,7 +43,7 @@ const sections = [
   ["libraries", "媒体目录", FolderOpen],
   ["downloaders", "下载器", Download],
   ["metadata", "元数据与 Jellyfin", Image],
-  ["sources", "RSS 与规则源", Rss],
+  ["sources", "来源", Rss],
   ["naming", "命名与网络", SlidersHorizontal],
   ["system", "系统维护", ShieldCheck],
   ["upscale", "AI 超分", Image],
@@ -62,6 +63,11 @@ export function SettingsPage() {
     [ruleEditingId, setRuleEditingId] = useState<string | null>(null),
     [ruleSource, setRuleSource] = useState(""),
     [ruleDoc, setRuleDoc] = useState(""),
+    [ruleKind, setRuleKind] = useState(""),
+    [ruleQuery, setRuleQuery] = useState(""),
+    [rulePage, setRulePage] = useState(1),
+    [ruleReport, setRuleReport] = useState<Row | null>(null),
+    [ruleTestStatus, setRuleTestStatus] = useState(""),
     [ruleTest, setRuleTest] = useState<Row | null>(null),
     [testQuery, setTestQuery] = useState(""),
     [testResults, setTestResults] = useState<Row[]>([]),
@@ -120,6 +126,9 @@ export function SettingsPage() {
   }
   if (config.isLoading) return <Loading />;
   if (config.error) return <ErrorState error={config.error} />;
+  const filteredRules = (rules.data || []).filter(r => (!ruleKind || (r.document.provider === "maccms" ? "vod" : "kazumi") === ruleKind)
+    && r.name.toLowerCase().includes(ruleQuery.trim().toLowerCase()));
+  const currentRulePage = Math.min(rulePage, Math.max(1, Math.ceil(filteredRules.length / 8)));
   return (
     <>
       <PageHead
@@ -521,7 +530,7 @@ export function SettingsPage() {
               <section className="settings-panel">
                 <div className="section-title">
                   <div>
-                    <h2>Kazumi 规则源</h2>
+                    <h2>规则</h2>
                   </div>
                   <div className="setting-actions">
                     <RuleCatalog />
@@ -531,6 +540,8 @@ export function SettingsPage() {
                         setRuleEditingId(null);
                         setRuleSource("");
                         setRuleDoc("");
+                        setRuleReport(null);
+                        setRuleTestStatus("");
                         setRuleForm(true);
                       }}
                     >
@@ -539,19 +550,17 @@ export function SettingsPage() {
                     </Button>
                   </div>
                 </div>
-                <div className="callout">
-                  <Globe size={17} />
-                  {config.data?.resolver
-                    ? "网页解析服务已配置"
-                    : "浏览器解析未启用"}
+                <div className="tabs compact" aria-label="规则类型">
+                  {[["", "全部"], ["kazumi", "Kazumi"], ["vod", "影视"]].map(([kind, label]) => <button key={kind} className={ruleKind === kind ? "active" : ""} onClick={() => { setRuleKind(kind); setRulePage(1); }}>{label}</button>)}
                 </div>
+                <input aria-label="搜索已安装规则" placeholder="搜索规则" value={ruleQuery} onChange={e => { setRuleQuery(e.target.value); setRulePage(1); }} />
                 {rules.error && (
                   <ErrorState
                     error={rules.error}
                     retry={() => rules.refetch()}
                   />
                 )}
-                {rules.data?.map((r) => (
+                {filteredRules.slice((currentRulePage - 1) * 8, currentRulePage * 8).map((r) => (
                   <div className="rule-item" key={r.id}>
                     <div className="section-title">
                       <div>
@@ -592,6 +601,8 @@ export function SettingsPage() {
                           setRuleEditingId(r.id);
                           setRuleDoc(JSON.stringify(r.document, null, 2));
                           setRuleSource(r.source_url);
+                          setRuleReport(null);
+                          setRuleTestStatus("");
                           setRuleForm(true);
                         }}
                       >
@@ -615,11 +626,8 @@ export function SettingsPage() {
                     </div>
                   </div>
                 ))}
-                {!rules.data?.length && (
-                  <p className="settings-empty">
-                    从规则仓库选择来源，或通过文件、JSON、URL 自定义安装。
-                  </p>
-                )}
+                <Pagination page={currentRulePage} total={filteredRules.length} size={8} onChange={setRulePage} />
+                {!filteredRules.length && <p className="settings-empty">暂无规则</p>}
               </section>
             </>
           )}
@@ -702,54 +710,7 @@ export function SettingsPage() {
           )}
           {section === "upscale" && <UpscaleSettings />}
           {section === "system" && (
-            <section className="settings-panel">
-              <div className="section-title">
-                <div>
-                  <h2>系统维护</h2>
-                  <p>数据库、配置和缓存存放在持久化配置目录。</p>
-                </div>
-                <Badge state="collected">v{config.data?.version}</Badge>
-              </div>
-              <div className="settings-item">
-                <span className="item-icon">
-                  <Database size={22} />
-                </span>
-                <div>
-                  <strong>数据库快照</strong>
-                  <small>保存一致性备份到 /config/backups。</small>
-                </div>
-                <Button
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() =>
-                    run(
-                      () => post("/system/backup"),
-                      "数据库快照已保存到配置目录",
-                    )
-                  }
-                >
-                  创建备份
-                </Button>
-              </div>
-              <div className="callout">
-                完整备份请保存整个 /config 目录，其中 secret.key
-                用于解密下载器与元数据凭据。升级前会自动创建数据库快照。
-              </div>
-              <dl className="system-facts">
-                <dt>数据库</dt>
-                <dd>SQLite · WAL</dd>
-                <dt>媒体探测与封装</dt>
-                <dd>FFmpeg / ffprobe</dd>
-                <dt>网页解析</dt>
-                <dd>
-                  {config.data?.resolver
-                    ? "已配置独立解析服务"
-                    : "未启用（可选）"}
-                </dd>
-                <dt>文件访问范围</dt>
-                <dd>{config.data?.roots.join("、")}</dd>
-              </dl>
-            </section>
+            <SystemSettings config={config.data} />
           )}
         </div>
       </div>
@@ -1190,7 +1151,7 @@ export function SettingsPage() {
         </form>
       </Dialog>
       <Dialog
-        title={ruleEditingId ? "编辑 Kazumi 规则" : "自定义安装 Kazumi 规则"}
+        title={ruleEditingId ? "编辑规则" : "自定义安装"}
         description=""
         open={ruleForm}
         onClose={() => setRuleForm(false)}
@@ -1199,7 +1160,7 @@ export function SettingsPage() {
         <div className="form-stack">
           <Field
             label="选择 JSON 文件"
-            hint="支持 Kazumi 单个规则文件，最大 4 MB。"
+            hint="最大 4 MB"
           >
             <input
               type="file"
@@ -1214,9 +1175,11 @@ export function SettingsPage() {
                     (await file.text()).replace(/^\uFEFF/, ""),
                   );
                   setRuleDoc(JSON.stringify(document, null, 2));
+                  setRuleReport(null);
+                  setRuleTestStatus("");
                   if (!ruleEditingId) setRuleSource("");
                   return true;
-                }, "文件已读取，校验并保存后完成安装");
+                }, "");
                 e.target.value = "";
               }}
             />
@@ -1224,7 +1187,7 @@ export function SettingsPage() {
           <Field label="规则文件地址">
             <input
               value={ruleSource}
-              onChange={(e) => setRuleSource(e.target.value)}
+              onChange={(e) => { setRuleSource(e.target.value); setRuleReport(null); setRuleTestStatus(""); }}
               placeholder="https://…/rule.json"
             />
           </Field>
@@ -1233,15 +1196,22 @@ export function SettingsPage() {
               className="code-editor"
               rows={12}
               value={ruleDoc}
-              onChange={(e) => setRuleDoc(e.target.value)}
+              onChange={(e) => { setRuleDoc(e.target.value); setRuleReport(null); setRuleTestStatus(""); }}
               placeholder={'{"name":"我的来源", "baseURL":"https://…", …}'}
             />
           </Field>
+          {ruleTestStatus && <p role="status">{ruleTestStatus}</p>}
+          {ruleReport && <div role="status"><p>已导入 {ruleReport.installed.length} · 已存在 {ruleReport.existing.length} · 跳过 {ruleReport.skipped.length}</p>{ruleReport.skipped.map((item: Row, i: number) => <p key={i} className="muted">{item.name}：{item.reason}</p>)}</div>}
           <div className="dialog-footer">
+            <Button variant="outline" disabled={busy || !ruleDoc.trim()} onClick={async () => {
+              setRuleTestStatus("");
+              const result = await run(() => post<Row>("/rules/sources/test", { document: JSON.parse(ruleDoc) }), "");
+              if (result) setRuleTestStatus(`连接成功 · ${result.count} 个测试结果`);
+            }}>测试连接</Button>
             <Button
               disabled={busy}
               onClick={async () => {
-                const result = await run(() => {
+                const result = await run(async () => {
                   const data = {
                     source_url: ruleSource,
                     document: ruleDoc ? JSON.parse(ruleDoc) : undefined,
@@ -1252,7 +1222,8 @@ export function SettingsPage() {
                     ? put(`/rules/${ruleEditingId}`, data)
                     : post("/rules", data);
                 }, "规则已保存");
-                if (result) setRuleForm(false);
+                if (result?.imported) setRuleReport(result);
+                else if (result) setRuleForm(false);
               }}
             >
               校验并保存

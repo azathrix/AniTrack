@@ -1,0 +1,7 @@
+{
+  "catalog_id": "vod/lzi",
+  "provider": "maccms",
+  "name": "量子",
+  "version": "1",
+  "baseURL": "https://cj.lziapi.com/api.php/provide/vod/"
+}

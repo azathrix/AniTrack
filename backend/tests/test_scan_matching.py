@@ -2,12 +2,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 from sqlalchemy import select
 
 from app.db import session
 from app.media import scan_library
 from app.models import DownloadTask, ExternalIdentity, MediaFile, OrganizationPlan, Work
 from app.providers import PROVIDERS
+from app.matching import scan_hints, season_number
 
 
 def create_library(client, environment, kind, paths):
@@ -40,6 +42,80 @@ def provider(monkeypatch, candidates, seasons=(1, 2), error=None):
 
 def candidate(identity="100", title="Blue Sky", year=2026, kind="tv"):
     return {"provider": "tmdb", "external_id": identity, "title": title, "year": year, "kind": kind}
+
+
+@pytest.mark.parametrize("folder, expected", [
+    ("第一季 (2017) 全10集 4K (NF.WEB-DL.x265.10bit.SDR.DDP5.1.Atmos-SONiC)", 1),
+    ("第二季（2019）全8集 4K", 2), ("第三季 (2020) 全8集 4K", 3),
+    ("第１２季 1080p", 12), ("第二十三季", 23), ("第十季", 10),
+    ("Dark Season 02 (2019) 2160p", 2), ("Dark.S03.1080p", 3), ("Season 02 - 1080p", 2),
+    ("Specials", 0), ("Season 00", 0), ("全8集 4K", None),
+    ("S01-S03", None), ("Season 1-3", None), ("第一季至第三季", None),
+    ("第1-3季", None), ("第一季 第二季 合集", None), ("ABCS02", None),
+])
+def test_decorated_season_folders(folder, expected):
+    assert season_number(folder) == expected
+
+
+def test_scan_hints_uses_show_folder_not_season_year():
+    root = Path("/media/tv")
+    parsed = scan_hints(root / "暗黑/第二季 (2019) 全8集 4K/01.mkv", root, "tv")
+    assert (parsed["title"], parsed["season"], parsed["episode"]) == ("暗黑", 2, 1)
+    assert parsed.get("year") is None
+    assert parsed["folder_key"] == str(root / "暗黑")
+    explicit = scan_hints(root / "暗黑/第三季 (2020)/Dark S02E04.mkv", root, "tv")
+    assert (explicit["season"], explicit["episode"]) == (2, 4)
+    embedded = scan_hints(root / "Dark Season 02 (2019)/01.mkv", root, "tv")
+    assert (embedded["title"], embedded["season"]) == ("Dark", 2)
+    assert embedded.get("year") is None
+
+
+async def test_decorated_multiseason_scan_and_readonly_path_repair(client, environment, monkeypatch):
+    remote = provider(monkeypatch, [candidate(title="暗黑", year=2017)], seasons=(1, 2, 3))
+    paths = [f"暗黑/第{season}季 ({year}) 全8集 4K/{episode:02d}.mkv"
+        for season, year in [(1, 2017), (2, 2019), (3, 2020)] for episode in [1, 2]]
+    library_id, root = create_library(client, environment, "tv", paths)
+    await scan_library(library_id, lambda *_: None)
+    files = client.get("/api/v1/files").json()
+    assert remote.search.await_count == 1
+    assert len({file["work_id"] for file in files}) == 1
+    assert sorted((file["season"], file["episode"]) for file in files) == [(s, e) for s in [1, 2, 3] for e in [1, 2]]
+    ids = [file["id"] for file in files]
+    preview = client.post("/api/v1/organization/preview", json={"file_ids": ids}).json()
+    assert all(entry["status"] == "ready" for entry in preview["entries"])
+    assert len({entry["target"] for entry in preview["entries"]}) == 6
+    # Older UI defaulted all seasons to 1 and marked them as manual. A rescan
+    # must preserve that confirmation; explicit path suggestions can repair it.
+    for identity in ids:
+        assert client.put(f"/api/v1/files/{identity}", json={"season": 1}).status_code == 200
+    await scan_library(library_id, lambda *_: None)
+    assert {file["season"] for file in client.get("/api/v1/files").json()} == {1}
+    response = client.post("/api/v1/files/path-mappings", json={"file_ids": ids})
+    assert response.status_code == 200
+    assert sorted((row["season"], row["episode"]) for row in response.json()) == [(s, e) for s in [1, 2, 3] for e in [1, 2]]
+    assert {file["season"] for file in client.get("/api/v1/files").json()} == {1}
+    assert len(list(root.rglob("*.mkv"))) == 6
+    assert client.post("/api/v1/files/path-mappings", json={"file_ids": ["missing"]}).status_code == 400
+    assert client.post("/api/v1/files/path-mappings", json={"file_ids": []}).status_code == 422
+
+
+async def test_unchanged_scan_fills_missing_season_but_keeps_nfo_and_manual_mapping(client, environment, monkeypatch):
+    provider(monkeypatch, [candidate()], seasons=(1, 2))
+    library_id, root = create_library(client, environment, "tv", [
+        "Blue Sky/第二季 (2020)/01.mkv", "Blue Sky/第二季 (2020)/02.mkv", "Blue Sky/第二季 (2020)/03.mkv"])
+    (root / "Blue Sky/第二季 (2020)/02.nfo").write_text('<episodedetails><season>7</season><episode>9</episode></episodedetails>')
+    await scan_library(library_id, lambda *_: None)
+    with session() as db:
+        for media in db.scalars(select(MediaFile)):
+            if Path(media.path).name == "01.mkv":
+                media.season = None
+            if Path(media.path).name == "03.mkv":
+                media.season, media.parsed = None, {**media.parsed, "manual_mapping": True}
+    await scan_library(library_id, lambda *_: None)
+    files = {Path(file["path"]).name: file for file in client.get("/api/v1/files").json()}
+    assert files["01.mkv"]["season"] == 2
+    assert (files["02.mkv"]["season"], files["02.mkv"]["episode"]) == (7, 9)
+    assert files["03.mkv"]["season"] is None
 
 
 async def test_scan_matches_once_per_work_and_preserves_seasons(client, environment, monkeypatch):

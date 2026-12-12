@@ -1,6 +1,8 @@
 """Website episode discovery shared by one-shot completion and scheduled following."""
 import re
 import hashlib
+
+import httpx
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -201,6 +203,13 @@ def binding_from(data, snapshot):
         "anchors": [{"episode": e["episode"], "url": e["url"]} for e in snapshot["entries"] if e["state"] == "missing"][:3]}
 
 
+def alternatives(db, sub):
+    from .source_library import website_sources
+    return [WebsiteInput(**{**source, "work_id": sub.work_id, "library_id": sub.library_id}).model_dump()
+            for source in website_sources(db, sub.work_id) if source.get("season") == sub.season
+            and any(source.get(k) != sub.binding.get(k) for k in ("rule_id", "source", "road"))]
+
+
 async def check_website(identity):
     with session() as db:
         item = db.get(Subscription, identity)
@@ -208,7 +217,26 @@ async def check_website(identity):
             return {"skipped": True}
         data = WebsiteInput(work_id=item.work_id, library_id=item.library_id, season=item.season, **item.binding)
         baseline, binding = item.baseline, item.binding
-    snapshot = await website_snapshot(data)
+        backup = get_setting(db, "backup_source:" + identity)
+    fallback = False
+    primary = data
+    try:
+        snapshot = await website_snapshot(data)
+        if snapshot.get("unconfirmed"):
+            raise ValueError("没有可确认的正片集号，请修正映射后再检查追番")
+        anchors = binding.get("anchors") if baseline is not None else None
+        if anchors and not any(e["state"] == "missing" and e["episode"] == a["episode"] and e["url"] == a["url"]
+                               for e in snapshot["entries"] for a in anchors):
+            raise ValueError("原线路的剧集链接已变化，无法确认线路身份，请重新绑定")
+    except (ValueError, OSError, TimeoutError, httpx.HTTPError):
+        if not backup or baseline is None or backup["primary"] != binding:
+            raise
+        data = WebsiteInput(**backup["source"])
+        if (data.work_id, data.library_id, data.season) != (primary.work_id, primary.library_id, primary.season):
+            raise
+        fallback = True
+        snapshot = await website_snapshot(data)
+        anchors = backup["anchors"]
     valid = [e for e in snapshot["entries"] if e["state"] == "missing"]
     added = 0
     with session() as db:
@@ -222,9 +250,14 @@ async def check_website(identity):
             return {"skipped": True}
         if snapshot.get("unconfirmed"):
             raise ValueError("没有可确认的正片集号，请修正映射后再检查追番")
-        if baseline is not None and binding.get("anchors"):
+        if fallback:
+            if backup["source"] not in alternatives(db, item):
+                raise ValueError("备用来源已移除，请重新设置")
+        if fallback and backup != get_setting(db, "backup_source:" + identity):
+            return {"skipped": True}
+        if baseline is not None and anchors:
             current = {e["episode"]: e["url"] for e in valid}
-            if not any(current.get(a["episode"]) == a["url"] for a in binding["anchors"]):
+            if not any(current.get(a["episode"]) == a["url"] for a in anchors):
                 raise ValueError("原线路的剧集链接已变化，无法确认线路身份，请重新绑定")
         if baseline is None:
             item.baseline = max((e["episode"] for e in valid), default=0)
@@ -246,6 +279,10 @@ async def check_website(identity):
             item.enabled = False
             item.next_check = None
             item.last_result = f"本季已完结；新增 {added} 个下载"
+        set_setting(db, "tracking:" + identity, {"latest": max((e["episode"] for e in valid), default=None),
+            "fallback": fallback, "error": ""})
+        if fallback:
+            item.last_result = "已使用备用来源 · " + item.last_result
     return {"added": added, "baseline_initialized": baseline is None}
 
 

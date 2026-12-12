@@ -13,20 +13,34 @@ def normalized_title(value):
     return "".join(c for c in unicodedata.normalize("NFKC", str(value)).casefold() if c.isalnum())
 
 
+SEASON_TOKEN = re.compile(r"第\s*([零〇一二三四五六七八九十两\d]+)\s*季|(?<![a-z0-9])(?:season[ ._-]*|s)(\d{1,3})(?![\da-z])", re.I)
+
+
+def season_marker(folder):
+    folder = unicodedata.normalize("NFKC", folder)
+    matches = list(SEASON_TOKEN.finditer(folder))
+    # A multi-season collection is not evidence for one season.
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    if re.match(r"\s*[-~至到]\s*(?:\d{1,3}(?![\da-z])|[一二三四五六七八九十])", folder[match.end():], re.I):
+        return None
+    return match
+
+
 def season_number(folder):
-    match = re.fullmatch(r"(?:season\s*|s)(\d{1,3})", folder, re.I)
-    chinese = re.fullmatch(r"第\s*([零一二三四五六七八九十百两\d]+)\s*季", folder)
+    folder = unicodedata.normalize("NFKC", folder)
+    match = season_marker(folder)
     if match:
-        return int(match[1])
-    if chinese:
-        number = chinese[1]
+        number = match[1] or match[2]
         if number.isdigit():
-            return int(number)
+            return int(number) if int(number) <= 999 else None
         digits = {c: i for i, c in enumerate("零一二三四五六七八九")}
-        digits["两"] = 2
-        if "百" not in number:
-            left, separator, right = number.partition("十")
-            return ((digits.get(left, 1) * 10 + digits.get(right, 0)) if separator else digits.get(number))
+        digits.update({"两": 2, "〇": 0})
+        left, separator, right = number.partition("十")
+        if separator and left in {"", *digits} and right in {"", *digits}:
+            return (digits[left] if left else 1) * 10 + (digits[right] if right else 0)
+        return digits.get(number)
     if folder.casefold() in {"specials", "special", "特别篇", "特別篇"}:
         return 0
     return None
@@ -38,16 +52,22 @@ def scan_hints(path, root, kind):
     relative = path.relative_to(root)
     series_root = path.parent
     folder_season = None
-    for index, part in enumerate(relative.parts[:-1]):
+    folder_title = None
+    for index in reversed(range(len(relative.parts) - 1)) if kind == "tv" else []:
+        part = unicodedata.normalize("NFKC", relative.parts[index])
         value = season_number(part)
         if value is not None:
             folder_season = value
-            series_root = root.joinpath(*relative.parts[:index])
+            marker = season_marker(part)
+            prefix = part[:marker.start()].strip(" ._-[]()") if marker else ""
+            # "Dark/第二季 (2019) 4K" belongs to Dark; "Dark S02" carries its own title.
+            series_root = root.joinpath(*relative.parts[:index + (1 if prefix else 0)])
+            folder_title = prefix or None
             break
     if parsed.get("season") is None and folder_season is not None:
         parsed["season"] = folder_season
     if series_root != root:
-        folder = parse_name(series_root.name)
+        folder = parse_name(folder_title or series_root.name)
         if not parsed.get("title") or str(parsed["title"]).isdigit():
             parsed["title"] = folder["title"]
         if not parsed.get("year") and folder.get("year"):
@@ -58,6 +78,27 @@ def scan_hints(path, root, kind):
     if ids:
         parsed["tmdb_hint"] = ids[-1]
     return parsed
+
+
+def path_mappings(db, file_ids):
+    """Read-only suggestions, applied only when the user confirms the match."""
+    from .models import Library
+    from .paths import checked_path
+    result = []
+    for identity in dict.fromkeys(file_ids):
+        media = db.get(MediaFile, identity)
+        if not media:
+            raise ValueError("文件不存在")
+        library = db.get(Library, media.library_id)
+        if not library or library.kind != "tv":
+            raise ValueError("请选择剧集文件")
+        path, root = checked_path(media.path), checked_path(library.path)
+        if not path.is_relative_to(root):
+            raise ValueError("文件不在所属媒体库目录内")
+        parsed = scan_hints(path, root, "tv")
+        result.append({"id": media.id, "season": parsed.get("season"), "episode": parsed.get("episode"),
+            "episode_end": parsed.get("episode_end")})
+    return result
 
 
 async def auto_match_scanned(file_ids):
@@ -132,6 +173,10 @@ async def auto_match_scanned(file_ids):
     with session() as db:
         for media in db.scalars(select(MediaFile).where(MediaFile.id.in_(file_ids))):
             work = db.get(Work, media.work_id) if media.work_id else None
+            if media.season is None and not media.parsed.get("manual_mapping") and media.state != "organized":
+                hints = path_mappings(db, [media.id])[0] if work and work.kind == "tv" else {}
+                if hints.get("season") is not None:
+                    media.season = hints["season"]
             if not work or not work.confirmed or work.kind != "tv" or media.season is not None or media.episode is None or media.parsed.get("manual_mapping"):
                 continue
             mapping = db.scalar(select(EpisodeMapping).where(EpisodeMapping.work_id == work.id,

@@ -9,7 +9,7 @@
   <section class="work"><div class="section-head"><h2>处理任务 <span id="task-count">0</span></h2><span id="disk" class="muted">读取磁盘空间…</span></div>
     <div class="metrics"><div><span>当前阶段</span><strong id="phase">等待任务</strong></div><div><span>处理速度</span><strong id="fps">— <em>fps</em></strong></div><div><span>预计剩余</span><strong id="eta">—</strong></div><div><span>编码器</span><strong id="encoder">—</strong></div></div>
     <div class="table-wrap"><table><thead><tr><th>任务</th><th>目标</th><th>状态与进度</th><th>处理信息</th><th></th></tr></thead><tbody id="tasks"><tr><td colspan="5" class="empty">暂无任务。在 NAS 中选择需要超分的作品或集数。</td></tr></tbody></table></div>
-    <small>速度为本次任务的平均处理帧率，剩余时间不含最终校验与传输。NAS 取回结果后，任务会从此处清理。</small>
+    <small>取消会停止处理并释放缓存；保留取消记录供发送端同步。NAS 或客户端取回结果后会清理任务。</small>
   </section>
   <details id="settings-panel" open><summary><span>性能与连接设置</span><span id="settings-summary" class="muted">读取设置…</span></summary>
     <form id="settings-form">

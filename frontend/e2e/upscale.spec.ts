@@ -48,6 +48,9 @@ test("超分设置、按季全选与达到目标的集数跳过", async ({ page 
   await page.getByRole("button", { name: "更多", exact: true }).click();
   await page.getByRole("menuitem", { name: "AI 超分", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "AI 超分", exact: true });
+  for (const label of ["作品分辨率", "作品模型"]) {
+    await expect.poll(() => dialog.getByLabel(label).evaluate(element => element.clientWidth)).toBeGreaterThan(120);
+  }
   await dialog.getByRole("checkbox", { name: "第 1 季", exact: true }).check();
   await expect(dialog.getByRole("button", { name: "确认", exact: true })).toBeEnabled();
   await dialog.getByRole("checkbox", { name: "全选作品中可超分的集数" }).check();

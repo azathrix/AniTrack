@@ -7,7 +7,8 @@ test("整理状态跟随文件，已整理记录按作品季分组并可选择�
     source: `/downloads/${work}-${episode}.mkv`, state: "organized", completed_at: "2026-10-10T00:00:00Z",
   });
   let pending = [
-    { ...file("running", "A", 1, 1), attention_state: "running", organization_job: { id: "job-a", state: "running" } },
+    { ...file("running", "A", 1, 1), attention_state: "running", organization_job: { id: "job-a", state: "running" },
+      organization_activity: { phase: "复制文件", completed_bytes: 1073741824, total_bytes: 4294967296 } },
     { ...file("queued", "A", 1, 2), attention_state: "queued", organization_job: { id: "job-a", state: "running" } },
     { ...file("failed", "B", 2, 1), attention_state: "failed", attention_reason: "目标目录不可写", organization_job: { id: "job-b", state: "failed" } },
   ];
@@ -43,9 +44,12 @@ test("整理状态跟随文件，已整理记录按作品季分组并可选择�
   await expect(page.getByRole("button", { name: "整理记录", exact: true })).toHaveCount(0);
   const running = page.getByRole("row").filter({ hasText: "A-S1E01.mkv" });
   await expect(running.getByText("整理中", { exact: true })).toBeVisible();
+  await expect(running.locator(".organization-activity")).toContainText("复制文件");
+  await expect(running.locator(".organization-activity")).toContainText("25%");
   await expect(running.getByRole("checkbox")).toBeDisabled();
   const queued = page.getByRole("row").filter({ hasText: "A-S1E02.mkv" });
   await expect(queued.getByText("排队中", { exact: true })).toBeVisible();
+  await expect(queued.locator(".organization-activity")).toHaveCount(0);
   const failed = page.getByRole("row").filter({ hasText: "B-S2E01.mkv" });
   await expect(failed.getByText("目标目录不可写", { exact: true })).toBeVisible();
   await page.screenshot({ path: `test-results/${info.project.name}-organization-status.png`, fullPage: true });

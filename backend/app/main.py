@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import math
-import os
 import secrets
 import sqlite3
 import tempfile
@@ -10,24 +9,24 @@ from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from argon2.exceptions import VerificationError
 from fastapi import APIRouter, Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
-from sqlalchemy import case, delete, func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 
 from .config import settings
-from .catalog import episode_presence, missing_episode, work_views
+from .catalog import missing_episode, work_views
+from .attention import router as attention_router
 from .db import get_setting, init_db, session, set_setting
 from .downloaders import adapter, capabilities
 from .jobs import background_service, enqueue
 from .media import bind_identity, episode_status
 from .media_views import file_summaries
 from .models import (Admin, DownloadTask, Downloader, Episode, EpisodeMapping, ExternalIdentity, Feed,
-                     Job, Library, MediaFile, OrganizationPlan, Resource, Rule, Season, Session, Setting, Subscription, TorrentPreview, Work, now)
+                     Job, Library, MediaFile, OrganizationPlan, Resource, Rule, Season, Session, Subscription, TorrentPreview, Work, now)
 from .network import client, http_url
 from .organizer import make_plan
 from .organization_history import cleanup_history, history_entries
@@ -40,9 +39,10 @@ from .resources import resource_provider, validate_rule
 from .review import count_pending, file_views
 from .rule_catalog import get_catalog, install_document, install_from_catalog, read_json, rule_url
 from .rss import router as rss_router
-from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, LibraryInput, LoginInput, OrganizationCleanupInput, SourceCollectInput, SubscriptionInput, WebsiteInput, WebsiteSourceDeleteInput, WebsiteSourceLabelInput, WorkView, WorksPage
+from .schemas import DownloadEditInput, DownloadInput, DownloaderInput, FilePathMappingInput, LibraryInput, LoginInput, OrganizationCleanupInput, SourceCollectInput, WebsiteInput, WebsiteSourceDeleteInput, WebsiteSourceLabelInput, WorkView, WorksPage
 from .security import decrypt, encrypt, hasher, new_session, require_admin
-from .subscriptions import preview_subscription
+from .api_helpers import get, row
+from .subscription_routes import router as subscription_router, subscriptions as subscriptions
 from .transfers import assert_download_idle, enqueue_download
 from .upscale import router as upscale_router
 from .watch_progress import router as watch_progress_router
@@ -51,6 +51,8 @@ from .watch_progress import router as watch_progress_router
 @asynccontextmanager
 async def lifespan(app):
     init_db()
+    from .bundled_rules import install_defaults
+    install_defaults()
     from .cinema import CinemaPages
     app.state.cinema = CinemaPages()
     try:
@@ -65,10 +67,6 @@ router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_admin)])
 attempts = {}
 
 
-def row(value, exclude=()):
-    return {column.name: getattr(value, column.name) for column in value.__table__.columns if column.name not in exclude}
-
-
 def apply_episode_mapping(media, values):
     if any(key in values for key in ["season", "episode", "episode_end"]):
         media.parsed = {**media.parsed, "manual_mapping": True}
@@ -80,13 +78,6 @@ def apply_episode_mapping(media, values):
             setattr(media, key, value)
     if media.episode_end is not None and (media.episode is None or media.episode_end < media.episode):
         raise ValueError("合并文件的结束集号不能小于起始集号")
-
-
-def get(db, model, identity):
-    found = db.get(model, identity)
-    if not found:
-        raise HTTPException(404, "记录不存在")
-    return found
 
 
 @app.exception_handler(ValueError)
@@ -291,7 +282,10 @@ def work_detail(identity: str, compact: bool = False):
         work = get(db, Work, identity)
         return {**work_view(db, work), "episodes": episode_status(db, identity),
             "updating": db.scalar(select(Job.id).where(Job.state.in_(["queued", "running"]),
-                Job.kind.in_(["scan", "organize", "archive", "download", "refresh_metadata", "upscale"])).limit(1)) is not None,
+                (Job.kind.in_(["scan", "organize", "archive"]) |
+                 (Job.kind.in_(["refresh_metadata", "upscale"]) & (Job.payload["work_id"].as_string() == identity)) |
+                 ((Job.kind == "download") & (Job.payload["task_id"].as_string().is_(None) | Job.payload["task_id"].as_string().in_(
+                     select(DownloadTask.id).where(DownloadTask.work_id == identity)))))).limit(1)) is not None,
             "airing": get_setting(db, "airing:" + identity),
             "website_bindings": get_setting(db, "website_bindings:" + identity), "website_sources": website_sources(db, identity),
             "subscriptions": [row(s) for s in db.scalars(select(Subscription).where(Subscription.work_id == identity, Subscription.kind == "kazumi"))],
@@ -491,14 +485,21 @@ async def discover_cinema(request: Request, page: int = Query(default=1, ge=1, l
 
 
 @router.get("/files")
-def files(status: str = "", q: str = "", review: bool = False, page: int = Query(default=0, ge=0)):
+def files(status: str = "", q: str = "", review: bool = False, file_id: str = "", page: int = Query(default=0, ge=0)):
     with session() as db:
         items = [item for item in file_views(db, compact=bool(page))
-            if (not q or q.casefold() in item["path"].casefold())
+            if (not file_id or item["id"] == file_id) and (not q or q.casefold() in item["path"].casefold())
             and (not (review or status == "pending") or item["needs_attention"])
             and (not status or status == "pending" or
                  (item["attention_state"] if review or status in {"conflict", "failed", "unmapped"} else item["state"]) == status)]
         return group_rows(items, page)
+
+
+@router.post("/files/path-mappings")
+def suggest_file_mappings(data: FilePathMappingInput):
+    from .matching import path_mappings
+    with session() as db:
+        return path_mappings(db, data.file_ids)
 
 
 @router.put("/files/{identity}")
@@ -979,183 +980,6 @@ def resources(q: str = ""):
         return [row(r) for r in db.scalars(query)]
 
 
-@router.get("/subscriptions")
-def subscriptions():
-    from .catalog import active_episode
-    with session() as db:
-        result = []
-        items = list(db.scalars(select(Subscription).order_by(Subscription.created_at.desc())))
-        if not items:
-            return result
-        ids = {item.work_id for item in items}
-        works = {work["id"]: work for work in work_views(db, list(db.scalars(select(Work).where(Work.id.in_(ids)))))}
-        counts = {(identity, season): (total, collected) for identity, season, total, collected in db.execute(
-            select(Episode.work_id, Episode.season, func.count(), func.sum(case((episode_presence(), 1), else_=0)))
-            .where(Episode.work_id.in_(ids), active_episode()).group_by(Episode.work_id, Episode.season))}
-        statuses = {setting.key: setting.value for setting in db.scalars(select(Setting).where(
-            Setting.key.in_(["subscription_completed:" + item.id for item in items])))}
-        for item in items:
-            total, collected = counts.get((item.work_id, item.season), (0, 0))
-            status = statuses.get("subscription_completed:" + item.id, {})
-            completed = bool(status.get("completed"))
-            result.append({**row(item), "work": works[item.work_id],
-                "completed": completed,
-                "cancelled": bool(status.get("cancelled")) or (not item.enabled and not completed),
-                "season_collected": collected, "season_total": total,
-                "next_check": (item.next_check or ((datetime.fromisoformat(item.last_checked) + timedelta(minutes=item.interval_minutes)).isoformat() if item.last_checked else None)) if item.enabled else None})
-        return result
-
-
-def check_subscription_input(db, data):
-    from .airing import season_airing
-    if data.kind == "kazumi" and data.enabled and season_airing(db, data.work_id, data.season).get("ended"):
-        raise ValueError("本季已完结，请使用补全资源")
-    work = get(db, Work, data.work_id)
-    if not work.confirmed:
-        raise ValueError("请先确认作品匹配")
-    if data.kind == "kazumi" and work.kind == "movie":
-        raise ValueError("电影请直接下载，无需追番")
-    try:
-        ZoneInfo(data.timezone)
-    except (ZoneInfoNotFoundError, ValueError):
-        raise ValueError("请选择有效的 IANA 时区")
-    if data.kind == "rss":
-        get(db, Downloader, data.downloader_id)
-        if data.filters.get("kazumi") or data.binding:
-            raise ValueError("RSS 与网站追番请分别创建")
-    library = get(db, Library, data.library_id)
-    if library.kind != work.kind:
-        raise ValueError("媒体库类型不匹配")
-
-
-@router.post("/subscriptions")
-async def create_subscription(data: SubscriptionInput):
-    from .websites import binding_from, next_due, website_snapshot
-    from .source_library import save_website_source, source_key
-    snapshot = None
-    if "timezone" not in data.model_fields_set:
-        data.timezone = os.getenv("TZ") or "Asia/Hong_Kong"
-    with session() as db:
-        check_subscription_input(db, data)
-    if data.kind == "kazumi":
-        website = WebsiteInput(work_id=data.work_id, library_id=data.library_id, season=data.season, **data.binding)
-        snapshot = await website_snapshot(website)
-        if snapshot.get("unconfirmed"):
-            raise ValueError("无法建立追踪起点，请先在补全预览中修正集数映射")
-        data.downloader_id = None
-        if "schedule_kind" not in data.model_fields_set:
-            data.schedule_kind = "daily"
-    with session(immediate=True) as db:
-        item = None
-        if data.kind == "kazumi":
-            for existing in db.scalars(select(Subscription).where(Subscription.kind == "kazumi",
-                    Subscription.work_id == data.work_id, Subscription.season == data.season)):
-                if source_key(existing.binding.get("rule_id"), existing.binding.get("source", "")) != source_key(data.binding.get("rule_id"), data.binding.get("source", "")):
-                    continue
-                if existing.enabled:
-                    return row(existing)
-                item = item or existing
-        if item is None:
-            item = Subscription(**data.model_dump())
-        else:
-            for key, value in data.model_dump().items():
-                setattr(item, key, value)
-        if snapshot:
-            item.binding = binding_from(website, snapshot)
-            item.baseline = max((e["episode"] for e in snapshot["entries"] if e.get("episode") is not None and e["state"] != "unmapped"), default=0)
-            item.next_check = next_due(item)
-            item.last_result = f"从第 {item.baseline} 集之后追踪"
-            save_website_source(db, website)
-        db.add(item)
-        db.flush()
-        if item.kind == "kazumi" and item.enabled:
-            set_setting(db, "subscription_completed:" + item.id, {"completed": False})
-        return row(item)
-
-
-@router.put("/subscriptions/{identity}")
-async def edit_subscription(identity: str, data: SubscriptionInput):
-    from .websites import binding_from, next_due, validate_target, website_snapshot
-    from .source_library import save_website_source, source_key
-    with session() as db:
-        check_subscription_input(db, data)
-        item = get(db, Subscription, identity)
-        if item.kind != data.kind:
-            raise ValueError("追番方式不能直接切换，请新建对应类型的订阅")
-        mapping_keys = ("rule_id", "source", "road", "road_name", "episode_offset", "mappings")
-        rebind = item.kind == "kazumi" and (any(item.binding.get(key) != data.binding.get(key) for key in mapping_keys)
-            or item.season != data.season or item.work_id != data.work_id or (data.enabled and not item.enabled))
-        schedule_changed = (item.schedule_kind, item.timezone, item.interval_minutes) != (data.schedule_kind, data.timezone, data.interval_minutes)
-    snapshot = None
-    if rebind:
-        website = WebsiteInput(work_id=data.work_id, library_id=data.library_id, season=data.season, **data.binding)
-        snapshot = await website_snapshot(website)
-        if snapshot.get("unconfirmed"):
-            raise ValueError("无法建立追踪起点，请先修正集数映射")
-    with session(immediate=True) as db:
-        item = get(db, Subscription, identity)
-        if data.kind == "kazumi" and data.enabled:
-            active = db.scalars(select(Subscription).where(Subscription.kind == "kazumi",
-                Subscription.work_id == data.work_id, Subscription.season == data.season,
-                Subscription.enabled.is_(True), Subscription.id != identity))
-            if any(source_key(s.binding.get("rule_id"), s.binding.get("source", "")) ==
-                    source_key(data.binding.get("rule_id"), data.binding.get("source", "")) for s in active):
-                raise ValueError("该来源已在追番，请编辑现有设置")
-        for key, value in data.model_dump().items():
-            setattr(item, key, value)
-        if item.kind == "kazumi":
-            item.downloader_id = None
-            if item.enabled:
-                set_setting(db, "subscription_completed:" + item.id, {"completed": False})
-        if snapshot:
-            item.binding = binding_from(website, snapshot)
-            item.baseline = max((e["episode"] for e in snapshot["entries"] if e.get("episode") is not None and e["state"] != "unmapped"), default=0)
-        if item.kind == "kazumi":
-            website = WebsiteInput(work_id=item.work_id, library_id=item.library_id, season=item.season, **item.binding)
-            validate_target(db, website)
-            save_website_source(db, website)
-        if schedule_changed or (snapshot and item.enabled):
-            item.next_check = next_due(item)
-        return row(item)
-
-
-@router.post("/subscriptions/{identity}/cancel")
-def cancel_subscription(identity: str):
-    with session() as db:
-        item = get(db, Subscription, identity)
-        item.enabled, item.next_check, item.last_result = False, None, "已取消追番"
-        key = "subscription_completed:" + item.id
-        set_setting(db, key, {**get_setting(db, key), "cancelled": True})
-        return {"ok": True}
-
-
-@router.get("/subscriptions/defaults")
-def subscription_defaults():
-    return {"timezone": os.getenv("TZ") or "Asia/Hong_Kong", "schedule_kind": "daily"}
-
-
-@router.post("/subscriptions/{identity}/check")
-def check_subscription(identity: str):
-    with session() as db:
-        get(db, Subscription, identity)
-        return row(enqueue(db, "subscription", {"subscription_id": identity}))
-
-
-@router.get("/subscriptions/{identity}/preview")
-async def preview_subscription_route(identity: str):
-    from .websites import availability, website_snapshot
-    with session() as db:
-        item = get(db, Subscription, identity)
-        if item.kind == "rss":
-            return preview_subscription(db, item)
-        data = WebsiteInput(work_id=item.work_id, library_id=item.library_id, season=item.season, **item.binding)
-    snapshot = await website_snapshot(data)
-    with session() as db:
-        return [{**entry, "accepted": entry["state"] == "missing" and item.baseline is not None and entry["episode"] > item.baseline,
-            "reason": entry["reason"] or ("追踪起点之前，请使用补全" if item.baseline is None or entry["episode"] <= item.baseline else "等待检查更新")}
-            for entry in availability(db, data, snapshot["entries"])]
-
-
 @router.post("/resources/search")
 def start_resource_search(data: dict = Body(...)):
     from .search import search_groups
@@ -1335,12 +1159,18 @@ async def import_rule(data: dict = Body(...)):
     if not document and source_url:
         document = await read_json(source_url)
     with session() as db:
+        if isinstance(document, list) and document or isinstance(document, dict) and ("sources" in document or "sites" in document):
+            from .vod import install_sources
+            return {"imported": True, **install_sources(db, document)}
         rule = install_document(db, document, source_url)
         return row(rule)
 
 
 @router.get("/rules/catalog")
-async def rule_catalog(refresh: bool = False):
+async def rule_catalog(refresh: bool = False, kind: Literal["kazumi", "vod"] = "kazumi"):
+    if kind == "vod":
+        from .bundled_rules import catalog
+        return catalog()
     return await get_catalog(refresh)
 
 
@@ -1370,6 +1200,11 @@ async def test_source(data: dict = Body(...)):
 
 @router.post("/rules/catalog/install")
 async def install_catalog_rule(data: dict = Body(...)):
+    if data.get("kind") == "vod":
+        from .bundled_rules import install_entry
+        return row(install_entry(data.get("id")))
+    if data.get("kind", "kazumi") != "kazumi":
+        raise ValueError("不支持的规则类型")
     return row(await install_from_catalog(str(data.get("name", ""))))
 
 
@@ -1531,6 +1366,8 @@ async def image_proxy(url: str):
     return Response(bytes(data), media_type=content_type, headers={"Cache-Control": "private, max-age=86400"})
 
 
+app.include_router(subscription_router)
+app.include_router(attention_router)
 app.include_router(upscale_router)
 app.include_router(playback_router)
 app.include_router(watch_progress_router)

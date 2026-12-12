@@ -1,6 +1,3 @@
-import os
-from pathlib import Path
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -10,7 +7,11 @@ from app.main import app, attempts
 
 
 @pytest.fixture
-def environment(tmp_path, monkeypatch):
+def environment(tmp_path, monkeypatch, request):
+    # Most tests install their own fixed rules. Defaults have dedicated startup
+    # tests and must not add real external sites to unrelated search fixtures.
+    if not request.node.get_closest_marker("bundled_rules"):
+        monkeypatch.setattr("app.bundled_rules.documents", lambda: [])
     monkeypatch.setenv("ANITRICK_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.setenv("ANITRICK_ALLOWED_ROOTS", str(tmp_path / "media"))
     monkeypatch.setenv("ANITRICK_SCHEDULER", "false")

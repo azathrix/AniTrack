@@ -59,6 +59,10 @@ class SubscriptionInput(BaseModel):
     timezone: str = "Asia/Hong_Kong"
 
 
+class FilePathMappingInput(BaseModel):
+    file_ids: list[str] = Field(min_length=1, max_length=2000)
+
+
 class WebsiteInput(BaseModel):
     work_id: str
     library_id: str

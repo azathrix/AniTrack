@@ -1,6 +1,6 @@
 services:
   anitrick:
-    image: anitrack:local
+    image: ${APP_IMAGE:-anitrack:local}
     build: .
     container_name: anitrack
     restart: unless-stopped
@@ -25,7 +25,7 @@ services:
 
   resolver:
     profiles: [browser]
-    image: anitrack-resolver:local
+    image: ${RESOLVER_IMAGE:-anitrack-resolver:local}
     build: ./resolver
     restart: unless-stopped
     init: true

@@ -91,3 +91,42 @@ def test_existing_independent_node_is_monitored_without_interruption(panel):
         assert client.post("/api/stop").status_code == 409
         assert client.put("/api/settings", json={"quality": 20}).status_code == 409
     assert client.get("/api/status").json()["state"] == "stopped"
+
+
+def test_panel_cancels_stopped_task_without_starting_node(panel):
+    client, root, app = panel
+    identity = "b" * 32
+    server.write(identity, {"state": "queued", "height": 1080})
+    folder = root / "data/upscaler/tasks" / identity
+    (folder / "input.mp4").write_bytes(b"orphan copy")
+    assert client.post(f"/api/tasks/{identity}/cancel", headers={"X-Node-Control": ""}).status_code == 403
+    assert client.post("/api/tasks/not-an-id/cancel").status_code == 400
+    assert client.post(f"/api/tasks/{identity}/cancel").status_code == 200
+    assert not app.state.node.alive
+    assert not (folder / "input.mp4").exists()
+    assert server.read(identity)["state"] == "cancelled"
+
+
+def test_panel_forwards_cancel_to_live_node(panel, monkeypatch):
+    import threading
+    client, root, app = panel
+    started = threading.Event()
+    released = threading.Event()
+    def process(source, target, height, stop, report):
+        started.set()
+        assert stop.wait(10)
+        assert source.exists()
+        released.set()
+        raise ValueError("cancelled")
+    monkeypatch.setattr(server, "process", process)
+    identity = "c" * 32
+    server.write(identity, {"state": "queued", "height": 1080, "suffix": ".mp4"})
+    folder = root / "data/upscaler/tasks" / identity
+    (folder / "input.mp4").write_bytes(b"fixture")
+    assert client.post("/api/start").status_code == 200
+    assert started.wait(5)
+    assert client.post(f"/api/tasks/{identity}/cancel").status_code == 200
+    assert released.is_set()
+    assert server.read(identity)["state"] == "cancelled"
+    assert not (folder / "input.mp4").exists()
+    assert app.state.node.alive

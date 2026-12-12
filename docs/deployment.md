@@ -37,6 +37,8 @@
 | `.env` | 默认 | 含义 |
 | --- | --- | --- |
 | `PORT` | `9527` | 宿主机 Web 端口 |
+| `APP_IMAGE` | `anitrack:local` | 主服务镜像 |
+| `RESOLVER_IMAGE` | `anitrack-resolver:local` | 浏览器解析镜像 |
 | `CONFIG_PATH` | `./data/config` | 本地配置目录 |
 | `MEDIA_PATH` | `./data/media` | 媒体共享根目录 |
 | `MEDIA_CONTAINER_PATH` | `/media` | 容器内媒体根目录，可兼容现有挂载 |
@@ -94,3 +96,19 @@ docker buildx build --platform linux/arm64 -t anitrick:arm64 --output type=docke
 ```
 
 多架构仓库发布可使用 `docker buildx build --platform linux/amd64,linux/arm64 -t 你的仓库/anitrick:版本 --push .`；需自行配置仓库登录。这份项目未自动发布任何镜像。
+
+### 拉取预构建镜像
+
+仓库上传 GitHub 后，可手动执行 Actions → Publish images。它构建 amd64、arm64 镜像，以完整 Git 提交号为版本发布到 GHCR；普通提交不会触发发布。首次发布后需给 NAS 配置仓库读取权限（私有包先 `docker login ghcr.io`），或把镜像包设为公开。以下占位符需要替换为实际账号和已成功发布的提交号：
+
+```sh
+sudo sh scripts/deploy-nas.sh \
+  --image ghcr.io/账号/anitrack:提交号 \
+  --resolver-image ghcr.io/账号/anitrack-resolver:提交号
+```
+
+脚本保存镜像地址，下次执行会继续拉取镜像并启动，不在 NAS 安装编译依赖。拉取或权限检查失败时不替换正在运行的容器。需要回到上传源码构建时使用 `--build`。不使用浏览器解析可添加 `--without-browser`，此时无需解析镜像。
+
+### 临时记录保留
+
+服务每小时清理一次成功的下载同步、资源搜索记录（保留 7 天）和补全预览（保留 2 天，使用有效期仍为 24 小时）。失败任务、整理和超分记录、下载去重历史不自动删除。开启后台调度时执行清理。

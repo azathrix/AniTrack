@@ -289,3 +289,29 @@ def test_expired_torrent_previews_are_removed(client):
     schedule()
     with session() as db:
         assert not db.scalar(select(TorrentPreview))
+
+
+async def test_backup_follows_only_verified_same_season_and_keeps_primary(client, media_fixture):
+    from app.schemas import WebsiteInput
+    from app.source_library import save_website_source
+    data = website_fixture(media_fixture)
+    body = {"kind": "kazumi", **{k: data[k] for k in ("work_id", "library_id", "season")},
+            "binding": {k: data[k] for k in ("rule_id", "source", "road")}}
+    with patch("app.resources.KazumiProvider.chapters", new=AsyncMock(return_value=chapters(1, 2))):
+        follow = client.post("/api/v1/subscriptions", json=body).json()
+        path = "/api/v1/subscriptions/" + follow["id"]
+        backup = {**data, "source": "https://site.test/show/backup"}
+        assert client.put(path + "/backup", json=backup).status_code == 400
+        with session() as db:
+            save_website_source(db, WebsiteInput(**backup))
+        assert client.put(path + "/backup", json=backup).status_code == 200
+        assert client.get(path + "/diagnostics").json()["backup"] == 0
+    with patch("app.resources.KazumiProvider.chapters", new=AsyncMock(side_effect=[httpx.ConnectError("offline"), chapters(1, 2, 3)])):
+        await check_subscription(follow["id"], lambda *_: None)
+    item = client.get("/api/v1/subscriptions").json()[0]
+    assert item["tracking"]["fallback"] and item["tracking"]["latest"] == 3
+    assert item["binding"]["source"] == data["source"]
+    with session() as db:
+        assert db.scalar(select(DownloadTask)).details["source_selection"]["source"] == backup["source"]
+    assert client.put(path + "/backup", content="null", headers={"Content-Type": "application/json"}).status_code == 200
+    assert client.get(path + "/diagnostics").json()["backup"] == -1

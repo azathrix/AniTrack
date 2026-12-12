@@ -10,16 +10,17 @@ test("仓库安装、本地文件安装与规则编辑持久化", async ({ page 
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await settingsPage(page);
-  await page.getByRole("button", { name: "RSS 与规则源", exact: true }).click();
+  await page.getByRole("button", { name: "来源", exact: true }).click();
   await page.getByRole("button", { name: "规则仓库", exact: true }).click();
   const catalog = page.getByRole("dialog");
+  await catalog.getByRole("button", { name: "Kazumi", exact: true }).click();
   const entry = catalog
     .locator(".catalog-card")
     .filter({ hasText: "固定规则" });
   await expect(entry).toBeVisible();
   await catalog.getByLabel("搜索仓库规则").fill("没有此规则");
   await expect(
-    catalog.getByText("没有找到匹配的规则，试试其他关键词。"),
+    catalog.getByText("暂无规则", { exact: true }),
   ).toBeVisible();
   await catalog.getByLabel("搜索仓库规则").fill("");
   if (
@@ -35,6 +36,7 @@ test("仓库安装、本地文件安装与规则编辑持久化", async ({ page 
     fullPage: true,
   });
   await catalog.getByRole("button", { name: "关闭", exact: true }).click();
+  await page.getByLabel("搜索已安装规则").fill("固定规则");
   await expect(
     page.locator(".rule-item").filter({ hasText: "固定规则" }),
   ).toBeVisible();
@@ -65,6 +67,7 @@ test("仓库安装、本地文件安装与规则编辑持久化", async ({ page 
   ).toBeEnabled();
   await custom.getByRole("button", { name: "校验并保存" }).click();
   await expect(custom).not.toBeVisible();
+  await page.getByLabel("搜索已安装规则").fill(name);
   const installed = page.locator(".rule-item").filter({ hasText: name });
   await installed.getByRole("button", { name: "编辑规则" }).click();
   await page
@@ -74,7 +77,8 @@ test("仓库安装、本地文件安装与规则编辑持久化", async ({ page 
   await page.getByRole("button", { name: "校验并保存" }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   await page.reload();
-  await page.getByRole("button", { name: "RSS 与规则源", exact: true }).click();
+  await page.getByRole("button", { name: "来源", exact: true }).click();
+  await page.getByLabel("搜索已安装规则").fill(name);
   await expect(
     page.locator(".rule-item").filter({ hasText: name + "-修改" }),
   ).toHaveCount(1);

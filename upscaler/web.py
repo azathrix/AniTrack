@@ -2,6 +2,8 @@
 import asyncio
 import logging
 import re
+import urllib.error
+import urllib.request
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -117,7 +119,7 @@ def create_app(root, port=8092, auto_start=True):
         hosts = local_addresses() if settings.host == "0.0.0.0" else [settings.host]
         external = external_node()
         return {"state": "external" if external else node.state, "error": "" if external else node.error,
-            "alive": node.alive or external, "external": external, "engine": readiness(),
+            "alive": node.alive or external, "external": external, "task_cancel": True, "engine": readiness(),
             "machine": machine, "tasks": await asyncio.to_thread(task_snapshot, root),
             "addresses": [f"http://{host}:{settings.port}" for host in hosts or ["127.0.0.1"]]}
 
@@ -161,6 +163,41 @@ def create_app(root, port=8092, auto_start=True):
             raise HTTPException(409, "此节点由另一个控制台启动，请在原控制台按 Ctrl+C 停止")
         node.stop()
         return {"state": node.state}
+
+    @app.post("/api/tasks/{identity}/cancel")
+    async def cancel_task(identity: str):
+        if not re.fullmatch(r"[a-f0-9]{32}", identity):
+            raise HTTPException(400, "任务 ID 不正确")
+        async with settings_lock:
+            # An OS lock also guards against another launcher starting during disk cleanup.
+            if not node.alive:
+                ownership = InstanceLock(root / "data/upscaler/node.lock")
+                try:
+                    ownership.acquire()
+                except RuntimeError:
+                    pass
+                else:
+                    try:
+                        from .server import cancel_stored
+                        return await asyncio.to_thread(cancel_stored, root / "data/upscaler/tasks" / identity)
+                    except OSError as exc:
+                        raise HTTPException(503, "缓存仍在使用，请稍后重试") from exc
+                    finally:
+                        ownership.release()
+            host = "127.0.0.1" if settings.host == "0.0.0.0" else settings.host
+            def request_cancel():
+                request = urllib.request.Request(f"http://{host}:{settings.port}/tasks/{identity}/cancel",
+                    method="POST", headers={"Authorization": "Bearer " + token})
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
+                    with opener.open(request, timeout=60):
+                        return {"ok": True}
+                except urllib.error.HTTPError as exc:
+                    message = "节点版本不支持取消或任务已不存在，请更新节点后重试" if exc.code == 404 else "节点未能取消任务，请稍后重试"
+                    raise HTTPException(exc.code, message) from exc
+                except (OSError, urllib.error.URLError) as exc:
+                    raise HTTPException(503, "无法连接节点，请检查节点端口后重试；未删除任务文件") from exc
+            return await asyncio.to_thread(request_cancel)
 
     @app.get("/api/token")
     async def read_token():

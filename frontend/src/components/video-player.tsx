@@ -4,7 +4,9 @@ import Hls from "hls.js";
 import { api, ApiError, type Row } from "../api";
 
 // Keep player-specific behavior here so plugins (including danmaku) don't affect source selection.
-export function VideoPlayer({ url, type, storageKey, contextKey, selection, initialGeneration = 0, onRegistered, onError }: { url: string; type: string; storageKey: string; contextKey: string; selection: Row; initialGeneration?: number; onRegistered?: (id: number) => void; onError: (message: string) => void }) {
+export function VideoPlayer({ prefs, startAt, onTime, onFinish, url, type, storageKey, contextKey, selection, initialGeneration = 0, onRegistered, onError }: { prefs:{intro:number;outro:number;auto:boolean}; startAt:number; onTime:(time:number)=>void; onFinish?:()=>void; url: string; type: string; storageKey: string; contextKey: string; selection: Row; initialGeneration?: number; onRegistered?: (id: number) => void; onError: (message: string) => void }) {
+  const controls = useRef({prefs,onTime,onFinish,startAt});
+  controls.current={prefs,onTime,onFinish,startAt};
   const container = useRef<HTMLDivElement>(null);
   const errorHandler = useRef(onError);
   errorHandler.current = onError;
@@ -25,9 +27,11 @@ export function VideoPlayer({ url, type, storageKey, contextKey, selection, init
     const clientSession = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const key = `anitrick:playback:${storageKey}`;
     const selected = selectionRef.current;
+    let finished=false;
+    const initialTime=controls.current.startAt;
     const save = () => {
       if (!art || !loaded || !Number.isFinite(art.duration) || art.duration <= 0) return;
-      const position = art.currentTime, completed = art.video.ended;
+      const position = art.currentTime, completed = finished || art.video.ended;
       try { if (completed) localStorage.removeItem(key); else localStorage.setItem(key, String(position)); } catch { /* Storage may be disabled. */ }
       if (sessionId) void api("/playback/progress", { method: "POST", keepalive: true, body: JSON.stringify({ context: contextKey,
         media_key: storageKey, position, duration: art.duration, completed, selection: selected,
@@ -100,13 +104,37 @@ export function VideoPlayer({ url, type, storageKey, contextKey, selection, init
       if (!art || loaded) return;
       let time = previous?.completed ? 0 : previous?.position;
       if (time == null) { try { time = serverAvailable ? 0 : Number(localStorage.getItem(key)); } catch { time = 0; } }
+      time = initialTime || time || controls.current.prefs.intro;
+      try {
+        const speed=Number(localStorage.getItem(contextKey+":speed"));
+        if(speed>=0.25 && speed<=4) art.playbackRate=speed;
+      } catch { /* Browser storage unavailable */ }
       if (time > 0 && time < art.duration - 5) art.currentTime = time;
       loaded = true;
     });
-    art.on("video:timeupdate", () => { if (Date.now() - savedAt > 10000) save(); });
+    const finish = () => {
+      if (disposed || finished || !loaded) return;
+      finished=true;
+      save();
+      if (controls.current.prefs.auto) controls.current.onFinish?.();
+    };
+    art.on("video:ratechange",()=>{
+      if (loaded && art) try { localStorage.setItem(contextKey+":speed",String(art.video.playbackRate)); } catch { /* Session only */ }
+    });
+    art.on("video:timeupdate", () => {
+      if (!loaded || !art || disposed) return;
+      controls.current.onTime(art.currentTime);
+      const {outro}=controls.current.prefs;
+      if (!finished && outro>0 && art.duration>outro+5 && art.currentTime>=art.duration-outro) {
+        art.pause();
+        finish();
+        if (!controls.current.prefs.auto || !controls.current.onFinish) art.currentTime=art.duration;
+      } else if (Date.now() - savedAt > 10000) save();
+    });
+    art.on("video:play",()=>{finished=false;});
     art.on("video:pause", save);
     art.on("video:seeked", save);
-    art.on("video:ended", save);
+    art.on("video:ended", finish);
     art.on("video:error", () => errorHandler.current(art?.video.error?.code === 3 || art?.video.error?.code === 4
       ? "浏览器无法播放这个视频格式，请换源或使用本地播放器。" : "视频加载失败，请重试或换源。"));
     }

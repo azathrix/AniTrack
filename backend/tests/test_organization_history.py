@@ -128,3 +128,19 @@ def test_failed_job_before_file_move_is_visible_and_cannot_retry_over_active_job
     assert client.post(f"/api/v1/jobs/{job_id}/retry").status_code == 400
     with session() as db:
         assert db.get(Job, job_id).state == "failed"
+
+
+async def test_image_outage_does_not_block_organization(client, media_fixture, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.models import Work
+    with session() as db:
+        db.get(Work, media_fixture["work_id"]).poster = "https://image.test/poster.jpg"
+        plan = make_plan(db, [media_fixture["file_id"]])
+        identity = enqueue(db, "organize", {"plan_id": plan.id}).id
+    monkeypatch.setattr("app.organizer.artwork", AsyncMock(side_effect=[OSError("offline"), None]))
+    await run_job(identity)
+    assert len(history(client)) == 1
+    assert any(item["retry"] == plan.id for item in client.get("/api/v1/attention").json())
+    monkeypatch.setattr("app.attention.artwork", AsyncMock())
+    assert client.post(f"/api/v1/artwork/{plan.id}/retry").status_code == 200
+    assert not any(item["retry"] == plan.id for item in client.get("/api/v1/attention").json())

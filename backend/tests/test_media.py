@@ -1,3 +1,5 @@
+import copy
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,7 +11,7 @@ from app.media import bind_identity, episode_status, parse_name, scan_library
 from app.models import MediaFile, OrganizationPlan, Work
 from app.nfo import read_nfo, write_nfo
 from app.organizer import execute_plan, make_plan
-from app.paths import checked_path, map_remote_path, safe_move
+from app.paths import checked_path, digest, map_remote_path, safe_move
 
 
 @pytest.mark.parametrize("name,season,episode", [
@@ -108,26 +110,139 @@ async def test_organize_rejects_changed_file(media_fixture):
     assert media_fixture["source"].exists()
 
 
-async def test_restart_recovers_move_before_journal_commit(media_fixture):
+@pytest.mark.parametrize("after_unlink", [False, True])
+@pytest.mark.parametrize("copy_fallback", [False, True])
+async def test_restart_recovers_move_before_journal_commit(media_fixture, after_unlink, copy_fallback):
     f = media_fixture
     with session() as db:
         plan = make_plan(db, [f["file_id"]])
-        identity = plan.id
-    from app.organizer import _save
-    original = _save
-    calls = 0
-    def crash_after_move(*args):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
+        identity, target = plan.id, Path(plan.entries[0]["target"])
+    original = Path.unlink
+    def crash_after_move(path, *args, **kwargs):
+        if path == f["source"]:
+            if after_unlink:
+                original(path, *args, **kwargs)
             raise SystemExit("power loss")
-        return original(*args)
-    with patch("app.organizer._save", side_effect=crash_after_move), pytest.raises(SystemExit):
+        return original(path, *args, **kwargs)
+    original_link = os.link
+    def link(*args, **kwargs):
+        if copy_fallback:
+            raise OSError("no hardlink")
+        return original_link(*args, **kwargs)
+    with patch("pathlib.Path.unlink", crash_after_move), patch("app.paths.os.link", side_effect=link), pytest.raises(SystemExit):
         await execute_plan(identity, lambda *_: None)
+    assert target.exists() and f["source"].exists() != after_unlink
+    with session() as db:
+        operation = db.get(OrganizationPlan, identity).entries[0]["operations"][0]
+        assert not operation["done"]
+        assert bool(operation.get("digest")) == copy_fallback
     await execute_plan(identity, lambda *_: None)
     with session() as db:
         assert db.get(OrganizationPlan, identity).state == "completed"
         assert Path(db.get(MediaFile, f["file_id"]).path).exists()
+
+
+async def test_same_filesystem_organize_does_not_read_video_for_hash(media_fixture):
+    with session() as db:
+        identity = make_plan(db, [media_fixture["file_id"]]).id
+    reports = []
+    with patch("app.organizer.digest", side_effect=AssertionError("unnecessary full read")), \
+            patch("app.paths.digest", side_effect=AssertionError("unnecessary full read")):
+        await execute_plan(identity, lambda amount, message: reports.append(message))
+    assert any("移动文件" in message for message in reports)
+    with session() as db:
+        assert db.get(OrganizationPlan, identity).state == "completed"
+
+
+async def test_legacy_hash_journal_still_recovers(media_fixture):
+    f = media_fixture
+    with session() as db:
+        plan = make_plan(db, [f["file_id"]])
+        identity = plan.id
+        entries = copy.deepcopy(plan.entries)
+        operation = entries[0]["operations"][0]
+        operation["digest"] = digest(f["source"])
+        target = Path(operation["target"])
+        plan.entries = entries
+    target.parent.mkdir(parents=True)
+    f["source"].rename(target)
+    await execute_plan(identity, lambda *_: None)
+    assert target.exists()
+    with session() as db:
+        assert db.get(OrganizationPlan, identity).state == "completed"
+
+
+async def test_new_target_with_identical_contents_is_not_taken_over(media_fixture):
+    f = media_fixture
+    with session() as db:
+        plan = make_plan(db, [f["file_id"]])
+        identity, target = plan.id, Path(plan.entries[0]["target"])
+    target.parent.mkdir(parents=True)
+    target.write_bytes(f["source"].read_bytes())
+    with pytest.raises(FileExistsError):
+        await execute_plan(identity, lambda *_: None)
+    assert f["source"].exists() and target.exists()
+
+
+async def test_copy_progress_is_visible_on_active_file(client, media_fixture):
+    from app.jobs import enqueue, run_job
+    with session() as db:
+        plan = make_plan(db, [media_fixture["file_id"]])
+        identity = enqueue(db, "organize", {"plan_id": plan.id}).id
+    phases = set()
+    original = digest
+    def inspect_digest(path, report=None):
+        result = original(path, report)
+        rows = client.get("/api/v1/files?review=true").json()
+        active = next(row for row in rows if row["id"] == media_fixture["file_id"])
+        activity = active["organization_activity"]
+        phases.add(activity["phase"])
+        assert active["attention_state"] == "running"
+        assert activity["completed_bytes"] == activity["total_bytes"] == path.stat().st_size
+        return result
+    with patch("app.paths.os.link", side_effect=OSError("no hardlink")), patch("app.paths.digest", side_effect=inspect_digest):
+        await run_job(identity)
+    assert phases == {"校验源文件", "校验目标文件"}
+    assert client.get("/api/v1/files?review=true").json() == []
+
+
+async def test_recovery_does_not_delete_replaced_source(media_fixture):
+    from app.paths import file_identity
+    f = media_fixture
+    with session() as db:
+        plan = make_plan(db, [f["file_id"]])
+        identity = plan.id
+        entries = copy.deepcopy(plan.entries)
+        operation = entries[0]["operations"][0]
+        operation["identity"] = file_identity(f["source"])
+        target = Path(operation["target"])
+        plan.entries = entries
+    target.parent.mkdir(parents=True)
+    os.link(f["source"], target)
+    f["source"].unlink()
+    f["source"].write_bytes(b"a new file at the same path")
+    with pytest.raises(ValueError, match="已被替换"):
+        await execute_plan(identity, lambda *_: None)
+    assert f["source"].read_bytes() == b"a new file at the same path"
+    assert target.read_bytes() == b"test-video-data" * 100
+
+
+def test_copy_checkpoints_before_publish_and_reports_bytes(media_fixture):
+    source = media_fixture["source"]
+    target = media_fixture["destination"] / "copy.mkv"
+    expected_hash, size = digest(source), source.stat().st_size
+    progress = []
+    def verified(value):
+        assert value == expected_hash and source.exists() and not target.exists()
+        raise RuntimeError("journal write failed")
+    with patch("app.paths.os.link", side_effect=OSError("no hardlink")), pytest.raises(RuntimeError, match="journal"):
+        safe_move(source, target, size, source.stat().st_mtime,
+            report=lambda *args: progress.append(args), on_verified=verified)
+    assert ("复制文件", size, size) in progress
+    assert ("校验源文件", size, size) in progress
+    assert ("校验目标文件", size, size) in progress
+    assert source.exists() and not target.exists()
+    assert not list(target.parent.glob("*.anitrick-part"))
 
 
 def test_existing_target_never_overwritten(media_fixture):

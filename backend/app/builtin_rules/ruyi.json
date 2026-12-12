@@ -1,0 +1,7 @@
+{
+  "catalog_id": "vod/ruyi",
+  "provider": "maccms",
+  "name": "如意",
+  "version": "1",
+  "baseURL": "https://cj.rycjapi.com/api.php/provide/vod/"
+}

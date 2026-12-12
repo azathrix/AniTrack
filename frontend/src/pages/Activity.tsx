@@ -32,13 +32,15 @@ import {
 import { bytes, date } from "../lib/utils";
 import { Pagination } from "../components/pagination";
 import { TaskGroups } from "../components/task-groups";
+import { TrackingDetails } from "./Attention";
 import { RssSubscriptions } from "../components/rss";
 
 export function SubscriptionsPage({
   onOpen,
 }: {
-  onOpen: (id: string) => void;
+  onOpen: (id: string, season?:number, complete?:boolean) => void;
 }) {
+  const [params,setParams]=useSearchParams();
   const query = useQuery({
       queryKey: ["subscriptions"],
       queryFn: ({ signal }) => api<Row[]>("/subscriptions", { signal }),
@@ -46,13 +48,14 @@ export function SubscriptionsPage({
     }),
     [edit, setEdit] = useState<Row | null>(null),
     [preview, setPreview] = useState<Row[] | null>(null),
-    [kind, setKind] = useState("kazumi"),
+    [kind, setKind] = useState(params.get("kind")==="rss" ? "rss" : "kazumi"),
     [search, setSearch] = useState(""),
     [page, setPage] = useState(1),
     [previewPage, setPreviewPage] = useState(1),
     { run, busy } = useAction(["subscriptions", "work", "works", "downloads", "summary"]);
+  const requested=params.get("subscription");
   const isCancelled = (item: Row) => item.cancelled ?? (!item.enabled && !item.completed);
-  const visible = (query.data || []).filter(item => (kind === "rss" ? item.kind === "rss" : item.kind === "kazumi" && (kind === "cancelled" ? isCancelled(item) : !isCancelled(item) && (kind === "completed" ? item.completed : !item.completed && item.enabled))) && item.work?.title.includes(search));
+  const visible = (query.data || []).filter(item => (!requested || requested===item.id) && (kind === "rss" ? item.kind === "rss" : item.kind === "kazumi" && (kind === "cancelled" ? isCancelled(item) : !isCancelled(item) && (kind === "completed" ? item.completed : !item.completed && item.enabled))) && item.work?.title.includes(search));
   const currentPage = Math.min(page, Math.max(1, Math.ceil(visible.length / 20)));
   async function toggle(item: Row) {
     await run(
@@ -69,6 +72,7 @@ export function SubscriptionsPage({
 
       />
       <div className="section-toolbar"><div className="tabs">{[["kazumi", "追番"], ["completed", "已完结"], ["cancelled", "已取消"], ["rss", "RSS"]].map(([key, label]) => <button key={key} className={kind === key ? "active" : ""} onClick={() => { setKind(key); setPage(1); }}>{label}</button>)}</div><input aria-label="搜索追番" placeholder="搜索" value={search} onChange={e => { setSearch(e.target.value); setPage(1); }} /></div>
+      {requested && <Button variant="ghost" onClick={()=>setParams({})}>查看全部追番</Button>}
       {kind === "rss" && <RssSubscriptions />}
       {(kind !== "rss" || visible.length > 0) && (query.isLoading ? (
         <Loading />
@@ -95,10 +99,10 @@ export function SubscriptionsPage({
                     </Badge>
                     <button
                       className="icon-action"
-                      aria-label="编辑追番"
+                      aria-label={item.tracking?.error ? "更换来源" : "编辑追番"}
                       onClick={() => setEdit(item)}
                     >
-                      <Settings2 size={18} />
+                      {item.tracking?.error ? "换源" : <Settings2 size={18} />}
                     </button>
                   </div>
                   <button
@@ -136,7 +140,8 @@ export function SubscriptionsPage({
                     {item.enabled ? date(item.next_check, item.timezone) : "—"}
                   </strong>
                 </span>
-                <p>{item.last_result}</p>
+                <p>{item.tracking?.latest != null && `来源更新至第 ${item.tracking.latest} 集 · `}{item.last_result}</p>
+                {item.kind==="kazumi" && <TrackingDetails item={item} open={onOpen}/>}
               </div>
               <footer>
                 <Button

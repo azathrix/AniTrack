@@ -29,11 +29,11 @@ def probe(path):
     return json.loads(data.stdout)
 
 
-def readiness():
+def readiness(model=None):
     executable = os.environ.get("UPSCALER_ENGINE", "realesrgan-ncnn-vulkan")
     models = Path(os.environ.get("UPSCALER_MODELS", str(Path(executable).parent / "models")))
     missing = [name for name in ("ffmpeg", "ffprobe", executable) if not shutil.which(name)]
-    model = json.loads(os.environ.get("UPSCALER_PERFORMANCE", "{}")).get("model", "realesr-animevideov3")
+    model = model or json.loads(os.environ.get("UPSCALER_PERFORMANCE", "{}")).get("model", "realesr-animevideov3")
     if model not in MODEL_NAMES:
         return {"ready": False, "engine": "Real-ESRGAN", "error": "不支持的超分模型，请重新选择"}
     names = [f"{model}-x{scale}" for scale in (2, 3, 4)] if model == "realesr-animevideov3" else [model]
@@ -45,8 +45,8 @@ def readiness():
         "error": "缺少：" + "、".join(missing) if missing else ""}
 
 
-def process(source: Path, target: Path, height: int, stop, report):
-    ready = readiness()
+def process(source: Path, target: Path, height: int, stop, report, model=None):
+    ready = readiness(model) if model else readiness()
     if not ready["ready"]:
         raise ValueError(ready["error"])
     info = probe(source)
@@ -73,7 +73,7 @@ def process(source: Path, target: Path, height: int, stop, report):
     with ProcessGroup(stop) as group:
         with (target.parent / "engine.log").open("wb") as log:
             metrics = run_frames(source, target, width, original_height, height, output_width, scale,
-                fps, duration, group, log, report)
+                fps, duration, group, log, report, **({"model": model} if model else {}))
         result = probe(target)
         def tracks(data):
             return Counter(s["codec_type"] for s in data["streams"] if s["codec_type"] in {"audio", "subtitle", "attachment"})

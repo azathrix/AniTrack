@@ -35,6 +35,17 @@ export default function PlaybackPage() {
 
 function WatchScreen({ work, storageKey, savedSelection, generation, localFallback, onBack }: { work: Row; storageKey: string; savedSelection?: Row; generation: number; localFallback: boolean; onBack: () => void }) {
   const lastGeneration = useRef(generation);
+  const prefKey = storageKey + ":preferences";
+  const [prefs,setPrefs] = useState(() => {
+    try { return { intro:0, outro:0, auto:true, ...JSON.parse(localStorage.getItem(prefKey) || "{}") }; }
+    catch { return {intro:0,outro:0,auto:true}; }
+  });
+  const clock = useRef(0), transfer = useRef(0);
+  function configure(key:string,value:number|boolean) {
+    const next={...prefs,[key]:value};
+    setPrefs(next);
+    try { localStorage.setItem(prefKey,JSON.stringify(next)); } catch { /* Private browsing */ }
+  }
   const [resume] = useState<Row>(() => {
     if (savedSelection) return savedSelection;
     if (!localFallback) return {};
@@ -66,7 +77,8 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
   useEffect(() => {
     if (initialized || (workId && !detail.data)) return;
     const local = (detail.data?.files || []).filter((f: Row) => f.state !== "missing" && (work.target_season == null || f.season === work.target_season));
-    const saved = work.target_season == null ? savedSources[0] : savedSources.find(item => item.season === work.target_season);
+    const preferred = savedSources.find(item => item.season === work.target_season && sameWebsite(item, resume.source));
+    const saved = preferred ? {...preferred,road:resume.road ?? preferred.road} : work.target_season == null ? savedSources[0] : savedSources.find(item => item.season === work.target_season);
     if (work.target_episode != null) {
       const matches = local.filter((f: Row) => f.episode != null && f.episode <= work.target_episode && (f.episode_end ?? f.episode) >= work.target_episode);
       if (matches.length === 1) {
@@ -125,13 +137,16 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
     }
     return () => { active = false; window.removeEventListener("pagehide", release); release(); };
   }, [selection, retry]);
-  function resetEpisode() { setEpisodeKey(""); setPage(1); setPendingEpisode(null); setNeedsChoice(""); }
-  function choose(index: number) { setEpisodeKey(episodes[index].id || episodes[index].url); setPage(Math.floor(index / 20) + 1); setPendingEpisode(null); setNeedsChoice(""); }
+  function resetEpisode() { transfer.current=0; clock.current=0; setEpisodeKey(""); setPage(1); setPendingEpisode(null); setNeedsChoice(""); }
+  function choose(index: number) { transfer.current=0; clock.current=0; setEpisodeKey(episodes[index].id || episodes[index].url); setPage(Math.floor(index / 20) + 1); setPendingEpisode(null); setNeedsChoice(""); }
   function preserveEpisode() {
     const number = mode === "local" ? selected?.episode : selected?.local_episode;
     const localSeason = mode === "local" ? selected?.season : selected?.local_season;
-    if (number != null && localSeason != null) setPendingEpisode({ season: localSeason, number });
-    else if (!pendingEpisode && selected) setNeedsChoice("无法确认对应集数，请选择剧集");
+    if (number != null && localSeason != null) { transfer.current=clock.current; setPendingEpisode({ season: localSeason, number }); }
+    else if (!pendingEpisode && selected) {
+      transfer.current=clock.current;
+      if (work.kind!=="movie" && detail.data?.kind!=="movie") setNeedsChoice("无法确认对应集数，请选择剧集");
+    }
     setEpisodeKey(""); setPage(1);
   }
   function pick(next: Row) { preserveEpisode(); setSource(next); setMode("website"); setRoad(next.road || 0); setSeason(next.season ?? next.target_season ?? season); setSearching(false); }
@@ -161,6 +176,8 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
       <section className="watch-main" aria-label="播放">
         <div className="watch-stage">
           {playing ? <VideoPlayer url={playing.url} type={playing.type} storageKey={playing.key} contextKey={storageKey}
+            prefs={prefs} startAt={transfer.current} onTime={time=>{clock.current=time; transfer.current=0;}}
+            onFinish={nextEpisode == null ? undefined : ()=>choose(nextEpisode)}
             initialGeneration={lastGeneration.current} onRegistered={id => { lastGeneration.current = id; }}
             selection={{ mode, source, season, road, episodeKey: selected?.id || selected?.url || episodeKey, page,
               work_id: workId, subject: work.subject, title, poster: detail.data?.poster || source?.poster || work.poster || "", kind: detail.data?.kind || source?.kind || work.kind || "", episode_title: selected?.title || "" }} onError={setError} /> : <div className="playback-placeholder" role="status">{resolving ? "解析中…" : error ? "暂时无法播放" : "等待选集"}</div>}
@@ -169,12 +186,16 @@ function WatchScreen({ work, storageKey, savedSelection, generation, localFallba
         <div className="watch-now"><div><h2>{selected?.title || "播放"}</h2>{mode === "website" && source?.rule_name && <span>{source.rule_name}</span>}</div>
           <div className="toolbar-actions"><Button variant="outline" disabled={previousEpisode == null} onClick={() => previousEpisode != null && choose(previousEpisode)}><ChevronLeft size={16} />上一集</Button><Button variant="outline" disabled={nextEpisode == null} onClick={() => nextEpisode != null && choose(nextEpisode)}>下一集<ChevronRight size={16} /></Button></div>
         </div>
+        <div className="toolbar-actions watch-options">
+          <label><input type="checkbox" checked={prefs.auto} onChange={e=>configure("auto",e.target.checked)}/> 自动连播</label>
+          {(["intro","outro"] as const).map(key=><label key={key}>{key==="intro"?"跳过片头":"跳过片尾"} <input type="number" min={0} max={600} value={prefs[key]} onChange={e=>configure(key,Math.min(600, Math.max(0, Number(e.target.value))))}/> 秒</label>)}
+        </div>
       </section>
       <aside className="watch-sidebar" aria-label="选集">
         <div className="watch-source-toolbar"><div className="tabs compact">
           {files.length > 0 && <button className={mode === "local" ? "active" : ""} onClick={() => { setMode("local"); resetEpisode(); }}>本地</button>}
           <button className={mode === "website" ? "active" : ""} onClick={() => { setMode("website"); setSearching(!source); resetEpisode(); }}>在线播放</button>
-        </div><Button size="sm" variant="ghost" onClick={() => setSearching(true)}><RefreshCw size={14} />换源</Button></div>
+        </div><Button size="sm" variant="ghost" onClick={() => {transfer.current=clock.current; setSearching(true);}}><RefreshCw size={14} />换源</Button></div>
         {mode === "local" ? <Field label="季"><select value={season} onChange={e => { setSeason(Number(e.target.value)); resetEpisode(); }}>{seasons.map(s => <option key={s} value={s}>{s === 0 ? "特别篇" : `第 ${s} 季`}</option>)}</select></Field> : <Field label="线路"><select value={road} onChange={e => { preserveEpisode(); setRoad(Number(e.target.value)); }}>{roads.data?.map((r, i) => <option key={i} value={i}>{r.name}</option>)}</select></Field>}
         {mode === "website" && savedSources.length > 1 && <Field label="已录入来源"><select value={savedSources.findIndex(item => item.season === season && sameWebsite(item, source))} onChange={e => {
           const item = savedSources[Number(e.target.value)]; if (item) pick(item);

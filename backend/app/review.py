@@ -142,6 +142,7 @@ def file_views(db, *, count_only=False, compact=False):
             "kind": kind, "work_title": work.title if work else Path(media.path).stem,
             "work_poster": work.poster if work else "", "work_year": work.year if work else None,
             "organization_job": {"id": job.id, "state": job.state} if job and unfinished else None,
+            "organization_activity": entry.get("activity") if state == "running" else None,
             "attention_state": state, "attention_reason": reason,
             "needs_attention": needs_attention,
             "issue": state if state in {"conflict", "failed"} else "", "error": reason or media.error})

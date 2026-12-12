@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertCircle,
   ArrowRight,
   Bell,
   CheckCircle2,
@@ -39,6 +40,7 @@ import { CinemaRedirect } from "./pages/Cinema";
 
 const PlaybackPage = lazy(() => import("./components/online-playback"));
 
+import { AttentionPage } from "./pages/Attention";
 const navigation = [
   { path: "/", label: "媒体库", en: "LIBRARY", icon: Library },
   { path: "/discover", label: "发现", en: "DISCOVER", icon: Compass },
@@ -46,6 +48,7 @@ const navigation = [
   { path: "/subscriptions", label: "追番", en: "FOLLOWING", icon: Bell },
   { path: "/organize", label: "整理", en: "ORGANIZE", icon: FolderSync },
   { path: "/downloads", label: "下载", en: "DOWNLOADS", icon: Download },
+  { path: "/attention", label: "异常处理", en: "ATTENTION", icon: AlertCircle },
   { path: "/upscale", label: "超分", en: "UPSCALE", icon: Clapperboard },
 ];
 function Auth({
@@ -142,8 +145,8 @@ export default function App() {
       null,
     ),
     [mobile, setMobile] = useState(false),
-    [selected, setSelected] = useState<{ id: string; season?: number } | null>(null);
-  const openWork = (id: string, season?: number) => setSelected({ id, season });
+    [selected, setSelected] = useState<{ id: string; season?: number; complete?:boolean } | null>(null);
+  const openWork = (id: string, season?: number, complete?:boolean) => setSelected({ id, season, complete });
   const summary = useQuery({
     queryKey: ["summary"],
     queryFn: ({ signal }) => api("/summary", { signal }),
@@ -262,6 +265,7 @@ export default function App() {
                 element={<SubscriptionsPage onOpen={openWork} />}
               />
               <Route path="/downloads" element={<DownloadsPage />} />
+              <Route path="/attention" element={<AttentionPage />} />
               <Route path="/history" element={<WatchHistoryPage />} />
               <Route path="/cinema" element={<CinemaRedirect />} />
               <Route path="/upscale" element={<UpscalePage />} />
@@ -271,7 +275,7 @@ export default function App() {
           </main>
         </div>
         {selected && (
-          <WorkDetail key={`${selected.id}:${selected.season ?? ""}`} id={selected.id} initialSeason={selected.season} onClose={() => setSelected(null)} />
+          <WorkDetail key={`${selected.id}:${selected.season ?? ""}`} id={selected.id} initialSeason={selected.season} complete={selected.complete} onClose={() => setSelected(null)} />
         )}{" "}
         </>}
         {createPortal(

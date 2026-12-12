@@ -69,9 +69,14 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
     # substitutes ffprobe; HTTP transfer, matching and archival use the real code.
     from unittest.mock import AsyncMock
 
+    from app import bundled_rules, transfers
     from app import media as media_module
-    from app import transfers
     from app.main import app
+    shipped_rules = bundled_rules.documents()
+    # Exercise the shipped catalogue and default installation without contacting
+    # external sites during deterministic desktop/mobile tests.
+    bundled_rules.documents = lambda: [{**d, "baseURL": f"http://127.0.0.1:8099/fixtures/vod/builtin-{i}",
+        "referer": "http://127.0.0.1:8099/fixtures/play-page/vod"} for i, d in enumerate(shipped_rules)]
     transfers.probe = AsyncMock(return_value={"streams": [{"codec_type": "video"}]})
     media_module.probe = transfers.probe
     original_which = transfers.shutil.which
@@ -388,15 +393,38 @@ with tempfile.TemporaryDirectory(prefix="anitrick-e2e-") as temp:
                     size=path.stat().st_size, mtime=path.stat().st_mtime, state=state, parsed={"title": item.title}))
         return {"title": title, "count": 302}
 
+    @fixtures.post("/fixtures/season-mapping/{scope}")
+    def season_mapping_fixture(scope: str):
+        from uuid import uuid4
+
+        from app.db import session
+        from app.models import Library, MediaFile, Work
+        folder = media / f"seasons-{scope}-{uuid4().hex[:8]}"
+        folder.mkdir()
+        with session() as db:
+            library = Library(name=f"季集测试-{scope}", path=str(folder))
+            db.add(library)
+            db.flush()
+            work = Work(title=f"季集测试-{scope}", confirmed=True, library_id=library.id)
+            db.add(work)
+            db.flush()
+            for season, year in [("第一", 2017), ("第二", 2019), ("第三", 2020)]:
+                for episode in range(1, 5):
+                    path = folder / "星河日记" / f"{season}季 ({year}) 全4集 4K" / f"{episode:02d}.mkv"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"season mapping fixture")
+                    db.add(MediaFile(path=str(path), library_id=library.id, work_id=work.id,
+                        season=1, episode=episode, state="matched", size=path.stat().st_size, mtime=path.stat().st_mtime,
+                        parsed={"manual_mapping": True}))
+            return {"work_id": work.id, "title": work.title}
 
     @fixtures.post("/fixtures/upscale/{scope}")
     def upscale_fixture(scope: str):
         if scope not in {"desktop", "mobile"}:
             return JSONResponse({"detail": "unknown fixture"}, status_code=400)
-        from uuid import uuid4
-
         from app.db import session
-        from app.models import Library, MediaFile, Season, Work, now
+        from app.models import Library, MediaFile, Work, Season, now
+        from uuid import uuid4
         folder = media / f"upscale-{scope}-{uuid4().hex[:8]}"
         folder.mkdir(exist_ok=True)
         with session() as db:

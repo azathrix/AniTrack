@@ -1,0 +1,7 @@
+{
+  "catalog_id": "vod/modu",
+  "provider": "maccms",
+  "name": "魔都",
+  "version": "1",
+  "baseURL": "https://www.mdzyapi.com/api.php/provide/vod/"
+}

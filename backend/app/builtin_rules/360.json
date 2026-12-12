@@ -1,0 +1,7 @@
+{
+  "catalog_id": "vod/360",
+  "provider": "maccms",
+  "name": "360",
+  "version": "1",
+  "baseURL": "https://360zyzz.com/api.php/provide/vod/"
+}

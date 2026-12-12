@@ -19,27 +19,40 @@ nas_profiles=$(stored COMPOSE_PROFILES)
 if [ ! -f "$env_file" ]; then nas_profiles=browser; fi
 nas_token=$(stored RESOLVER_TOKEN)
 nas_secure=$(stored SECURE_COOKIE); nas_secure=${nas_secure:-false}
+nas_image=$(stored APP_IMAGE); nas_image=${nas_image:-anitrack:local}
+nas_resolver_image=$(stored RESOLVER_IMAGE); nas_resolver_image=${nas_resolver_image:-anitrack-resolver:local}
+nas_mode=$(stored DEPLOY_MODE); nas_mode=${nas_mode:-build}
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --media|--data|--port|--uid|--gid)
+        --media|--data|--port|--uid|--gid|--image|--resolver-image)
             [ "$#" -ge 2 ] || fail "Missing value for $1"
             case "$1" in
                 --media) nas_media=$2;; --data) nas_data=$2;; --port) nas_port=$2;;
                 --uid) nas_uid=$2;; --gid) nas_gid=$2;;
+                --image) nas_image=$2; nas_mode=pull;; --resolver-image) nas_resolver_image=$2;;
             esac
             shift 2;;
         --without-browser) nas_profiles=''; shift;;
         --with-browser) nas_profiles=browser; shift;;
+        --build) nas_mode=build; nas_image=anitrack:local; nas_resolver_image=anitrack-resolver:local; shift;;
         -h|--help)
             printf '%s\n' 'Usage: sudo sh scripts/deploy-nas.sh [--media PATH] [--data PATH] [--port PORT]' \
                 '       [--uid UID] [--gid GID] [--without-browser | --with-browser]' \
+                '       [--image REGISTRY/APP:VERSION --resolver-image REGISTRY/RESOLVER:VERSION | --build]' \
                 'Defaults: /volume1/Assets3/Media -> /media; /volume1/docker/anitrick/data -> /config; port 9527.' \
                 'Settings are retained in .env.nas. Existing media permissions are never changed.'
             exit 0;;
         *) fail "Unknown option: $1";;
     esac
 done
+for value in "$nas_image" "$nas_resolver_image"; do
+    case "$value" in ''|-*|*[!a-zA-Z0-9._/:@-]*) fail 'Invalid image reference.';; esac
+done
+case "$nas_mode" in build|pull) ;; *) fail 'Invalid deployment mode.';; esac
+if [ "$nas_mode" = pull ] && [ "$nas_profiles" = browser ] && [ "$nas_resolver_image" = anitrack-resolver:local ]; then
+    fail 'Image deployment with browser parsing requires --resolver-image (or use --without-browser).'
+fi
 for value in "$nas_media" "$nas_data" "$nas_timezone" "$nas_token"; do
     case "$value" in *"'"*|*'
 '*) fail 'Paths and settings cannot contain single quotes or newlines.';; esac
@@ -93,6 +106,7 @@ trap 'rm -f "$env_temp"' EXIT
     printf "PORT='%s'\nCONFIG_PATH='%s'\nMEDIA_PATH='%s'\nMEDIA_CONTAINER_PATH='/media'\n" "$nas_port" "$nas_data" "$nas_media"
     printf "PUID='%s'\nPGID='%s'\nTZ='%s'\nSECURE_COOKIE='%s'\n" "$nas_uid" "$nas_gid" "$nas_timezone" "$nas_secure"
     printf "COMPOSE_PROFILES='%s'\nRESOLVER_URL='%s'\nRESOLVER_TOKEN='%s'\n" "$nas_profiles" "$nas_resolver" "$nas_token"
+    printf "APP_IMAGE='%s'\nRESOLVER_IMAGE='%s'\nDEPLOY_MODE='%s'\n" "$nas_image" "$nas_resolver_image" "$nas_mode"
 } > "$env_temp"
 mv -f "$env_temp" "$env_file"
 trap - EXIT
@@ -101,6 +115,8 @@ PORT=$nas_port CONFIG_PATH=$nas_data MEDIA_PATH=$nas_media MEDIA_CONTAINER_PATH=
 PUID=$nas_uid PGID=$nas_gid TZ=$nas_timezone SECURE_COOKIE=$nas_secure
 COMPOSE_PROFILES=$nas_profiles RESOLVER_URL=$nas_resolver RESOLVER_TOKEN=$nas_token
 export PORT CONFIG_PATH MEDIA_PATH MEDIA_CONTAINER_PATH PUID PGID TZ SECURE_COOKIE COMPOSE_PROFILES RESOLVER_URL RESOLVER_TOKEN
+APP_IMAGE=$nas_image RESOLVER_IMAGE=$nas_resolver_image
+export APP_IMAGE RESOLVER_IMAGE
 compose() {
     if [ "$compose_cli" = plugin ]; then
         docker compose --project-directory "$project_root" --env-file "$env_file" -p anitrack -f "$project_root/compose.yml" "$@"
@@ -109,8 +125,14 @@ compose() {
     fi
 }
 compose config --quiet
-printf 'Building AniTrack (port %s, media %s, data %s)...\n' "$nas_port" "$nas_media" "$nas_data"
-compose build
+if [ "$nas_mode" = pull ]; then
+    printf 'Pulling AniTrack images...\n'
+    compose pull anitrick
+    if [ "$nas_profiles" = browser ]; then compose pull resolver; fi
+else
+    printf 'Building AniTrack (port %s, media %s, data %s)...\n' "$nas_port" "$nas_media" "$nas_data"
+    compose build
+fi
 # Check access as the actual container user before replacing a running service.
 compose run --rm --no-deps --entrypoint python anitrick -c '
 import os, shutil, tempfile
@@ -125,7 +147,7 @@ for binary in ["ffmpeg", "ffprobe"]:
     if not shutil.which(binary):
         raise SystemExit(f"Missing {binary} in the application image")
 '
-compose up -d
+compose up -d --no-build
 if [ -z "$nas_profiles" ]; then compose --profile browser stop resolver; fi
 services=anitrick
 if [ "$nas_profiles" = browser ]; then services="$services resolver"; fi

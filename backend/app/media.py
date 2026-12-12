@@ -56,6 +56,11 @@ async def probe(path: Path) -> dict:
             process.kill()
             await process.wait()
         return {"warning": "媒体信息读取超时"}
+    except asyncio.CancelledError:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        raise
 
 
 def work_ids(db, work_id: str) -> dict:
@@ -88,12 +93,13 @@ def episode_status(db, work_id: str) -> list[dict]:
         DownloadTask.season == Episode.season, DownloadTask.episode == Episode.number,
         DownloadTask.state.not_in(["failed", "cancelled", "archived"])).order_by(
         DownloadTask.created_at.desc(), DownloadTask.id.desc()).limit(1).correlate(Episode).scalar_subquery()
-    query = select(Episode, episode_presence(), download_id).where(
+    download_state = select(DownloadTask.state).where(DownloadTask.id == download_id.correlate(Episode)).scalar_subquery()
+    query = select(Episode, episode_presence(), download_id, download_state).where(
         Episode.work_id == work_id, active_episode()).order_by(Episode.season, Episode.number)
-    for episode, present, active in db.execute(query):
+    for episode, present, active, task_state in db.execute(query):
         state = "collected" if present else "downloading" if active else "unknown" if not episode.air_date else "unaired" if episode.air_date > date.today().isoformat() else "missing"
         result.append({"id": episode.id, "season": episode.season, "number": episode.number, "title": episode.title,
-                       "air_date": episode.air_date, "state": state, "external_ids": episode.external_ids, "download_id": active,
+                       "air_date": episode.air_date, "state": state, "task_state": task_state, "external_ids": episode.external_ids, "download_id": active,
                        "metadata_pending": bool(episode.source_info.get("provisional"))})
     return result
 

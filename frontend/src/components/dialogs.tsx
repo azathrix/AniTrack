@@ -527,8 +527,9 @@ export function MatchDialog({
       files.map((f) => ({
         id: f.id,
         name: f.path.split(/[\\/]/).pop(),
-        season: f.season ?? 1,
-        episode: f.episode ?? 1,
+        path: f.path,
+        season: f.season ?? "",
+        episode: f.episode ?? "",
         episode_end: f.episode_end ?? "",
       })),
     ),
@@ -623,8 +624,8 @@ export function MatchDialog({
           library_id: work?.library_id,
           files: mapped.map((f) => ({
             id: f.id,
-            season: Number(f.season),
-            episode: Number(f.episode),
+            season: kind === "tv" && f.season !== "" ? Number(f.season) : null,
+            episode: kind === "tv" && f.episode !== "" ? Number(f.episode) : null,
             episode_end: f.episode_end === "" ? null : Number(f.episode_end),
           })),
         }),
@@ -690,13 +691,22 @@ export function MatchDialog({
       </form>
       <div className="matching-layout">
         <section>
-          <h3>
+          <div className="mapping-heading"><h3>
             原文件 <span>{files.length}</span>
-          </h3>
+          </h3>{kind === "tv" && files.length > 0 && <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
+            const result = await run(() => post<Row[]>("/files/path-mappings", { file_ids: files.map(f => f.id) }), "", []);
+            if (result) {
+              const hints = new Map(result.map(item => [item.id, item]));
+              setMapped(values => values.map(item => {
+                const hint = hints.get(item.id);
+                return hint ? { ...item, season: hint.season ?? "", episode: hint.episode ?? "", episode_end: hint.episode_end ?? "" } : item;
+              }));
+            }
+          }}>按路径识别</Button>}</div>
           {mapped.map((f, i) => ({ f, i })).slice((filePage - 1) * 10, filePage * 10).map(({ f, i }) => (
             <div className="mapping-file" key={f.id}>
               <FileVideo size={17} />
-              <p title={f.name}>{f.name}</p>
+              <p title={f.path}>{f.name}<small className="mapping-directory">{f.path.split(/[\\/]/).slice(-3, -1).join(" / ")}</small></p>
               {kind === "tv" && (
                 <div className="episode-inputs">
                   <label>
@@ -705,11 +715,12 @@ export function MatchDialog({
                       type="number"
                       min="0"
                       value={f.season}
+                      placeholder="待确认"
                       onChange={(e) =>
                         setMapped(
                           mapped.map((x, n) =>
                             n === i
-                              ? { ...x, season: Number(e.target.value) }
+                              ? { ...x, season: e.target.value === "" ? "" : Number(e.target.value) }
                               : x,
                           ),
                         )
@@ -722,11 +733,12 @@ export function MatchDialog({
                       type="number"
                       min="0"
                       value={f.episode}
+                      placeholder="待确认"
                       onChange={(e) =>
                         setMapped(
                           mapped.map((x, n) =>
                             n === i
-                              ? { ...x, episode: Number(e.target.value) }
+                              ? { ...x, episode: e.target.value === "" ? "" : Number(e.target.value) }
                               : x,
                           ),
                         )

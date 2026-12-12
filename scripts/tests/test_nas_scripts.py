@@ -49,6 +49,7 @@ case "$1" in
       run) [ "${NAS_TEST_DENY:-0}" = 0 ] || exit 13;;
       ps) printf '%s-container\n' "$3";;
       build) [ "${NAS_TEST_BUILD_FAIL:-0}" = 0 ] || exit 14;;
+      pull) [ "${NAS_TEST_PULL_FAIL:-0}" = 0 ] || exit 15;;
     esac;;
   *) exit 1;;
 esac
@@ -85,7 +86,7 @@ def test_deploy_defaults_retains_settings_and_checks_before_start(deployment):
     changed = (project / ".env.nas").read_text()
     assert "PORT='19527'" in changed and "COMPOSE_PROFILES=''" in changed and token in changed
     trace = log.read_text()
-    assert trace.index(" build|") < trace.index(" run --rm") < trace.index(" up -d|")
+    assert trace.index(" build|") < trace.index(" run --rm") < trace.index(" up -d --no-build|")
     assert str(media.name) in trace
     assert (media / "episode.mkv").read_bytes() == b"keep-original-media"
     assert (data / "anitrick.db").read_bytes() == b"keep-existing-database"
@@ -96,7 +97,7 @@ def test_deploy_does_not_start_after_build_or_permissions_fail(deployment, failu
     _, media, data, log, run = deployment
     result = run("--media", posix_path(media), "--data", posix_path(data), **{failure: "1"})
     assert result.returncode == (13 if failure == "NAS_TEST_DENY" else 14), result.stdout + result.stderr
-    assert " up -d|" not in log.read_text()
+    assert " up -d" not in log.read_text()
     assert (media / "episode.mkv").read_bytes() == b"keep-original-media"
     assert (data / "anitrick.db").read_bytes() == b"keep-existing-database"
 
@@ -163,3 +164,29 @@ def test_upload_copies_source_preserves_nas_data_and_supports_preview(tmp_path, 
         assert message in result.stderr
         assert "fatal: not a git repository" not in result.stderr
     assert (target / "data/anitrick.db").read_bytes() == b"keep-nas-database"
+
+
+def test_image_deployment_pulls_and_retains_mode(deployment):
+    project, media, data, log, run = deployment
+    args = ("--media", posix_path(media), "--data", posix_path(data), "--image", "ghcr.io/example/anitrack:abc123")
+    assert run(*args).returncode != 0  # Browser image must be explicit.
+    assert not (project / ".env.nas").exists()
+    result = run(*args, "--resolver-image", "ghcr.io/example/anitrack-resolver:abc123")
+    assert result.returncode == 0, result.stderr
+    trace = log.read_text()
+    assert " build|" not in trace
+    assert trace.index(" pull anitrick|") < trace.index(" pull resolver|") < trace.index(" run --rm") < trace.index(" up -d --no-build|")
+    assert "DEPLOY_MODE='pull'" in (project / ".env.nas").read_text()
+    assert run().returncode == 0
+    assert " build|" not in log.read_text()
+    assert run("--build").returncode == 0
+    assert "APP_IMAGE='anitrack:local'" in (project / ".env.nas").read_text()
+
+
+def test_pull_failure_preserves_running_service(deployment):
+    _, media, data, log, run = deployment
+    result = run("--media", posix_path(media), "--data", posix_path(data), "--image", "ghcr.io/example/anitrack:abc123",
+                 "--without-browser", NAS_TEST_PULL_FAIL="1")
+    assert result.returncode == 15
+    assert " up -d" not in log.read_text() and " run --rm" not in log.read_text()
+    assert (media / "episode.mkv").read_bytes() == b"keep-original-media"

@@ -119,6 +119,7 @@ async def test_worker_reserves_search_sync_and_subscription_slots(client, monkey
 
     monkeypatch.setattr(jobs, "run_job", hold)
     monkeypatch.setattr(jobs, "schedule", lambda: None)
+    monkeypatch.setattr("app.upscale.reconcile_remote_tasks", AsyncMock())
     with db.session() as session:
         kinds = ["download"] * 4 + ["upscale"] * 2 + ["organize", "archive", "scan",
             "resource_search", "sync_downloads", "subscription"]

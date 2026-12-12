@@ -11,7 +11,7 @@ from sqlalchemy import delete, or_, select
 
 from .db import get_setting, session, set_setting
 from .download_control import builtin
-from .models import DownloadTask, ExternalIdentity, Feed, Job, Library, Subscription, TorrentPreview, now
+from .models import DownloadTask, ExternalIdentity, Feed, Job, Library, Setting, Subscription, TorrentPreview, now
 
 logger = logging.getLogger("anitrick.jobs")
 
@@ -181,6 +181,8 @@ async def run_job(identity):
                 task.state, task.error = "awaiting_approval", str(exc)
             if kind == "subscription":
                 db.get(Subscription, payload["subscription_id"]).last_result = str(exc)
+                key = "tracking:" + payload["subscription_id"]
+                set_setting(db, key, {**get_setting(db, key), "error": str(exc)})
             if kind == "refresh_metadata":
                 key = "metadata_refresh:" + payload["work_id"]
                 set_setting(db, key, {**get_setting(db, key), "error": str(exc)})
@@ -212,6 +214,7 @@ def recover_download_jobs():
 
 async def worker():
     active = {}
+    cleanup_task = None
     recover_download_jobs()
     tick = 0
     try:
@@ -226,7 +229,9 @@ async def worker():
                         query = query.where(Job.kind.in_(kinds) if kinds else Job.kind.not_in(JOB_LANES))
                         query = query.where(or_(Job.kind != "upscale", Job.payload["retry_at"].as_string().is_(None),
                             Job.payload["retry_at"].as_string() <= now()))
-                        job = db.scalar(query)
+                        if lane == "upscale":
+                            query = query.order_by(None).order_by(Job.payload["priority"].as_string().desc(), Job.created_at, Job.id)
+                        job = db.scalar(query.limit(1))
                         if not job:
                             break
                         identity = job.id
@@ -234,9 +239,21 @@ async def worker():
                     active[asyncio.create_task(run_job(identity))] = lane
             if tick % 30 == 0:
                 schedule()
+                if cleanup_task is None or cleanup_task.done():
+                    from .upscale import reconcile_remote_tasks
+                    # Cleanup has its own lane: an offline node cannot block regular jobs.
+                    if cleanup_task is not None:
+                        try:
+                            cleanup_task.result()
+                        except Exception:
+                            logger.exception("超分节点清理失败，将在下次继续")
+                    cleanup_task = asyncio.create_task(reconcile_remote_tasks())
             tick += 1
             await asyncio.sleep(1)
     finally:
+        if cleanup_task is not None:
+            cleanup_task.cancel()
+            await asyncio.gather(cleanup_task, return_exceptions=True)
         for task in active:
             task.cancel()
         await asyncio.gather(*active, return_exceptions=True)
@@ -257,9 +274,11 @@ def schedule():
         db.execute(delete(TorrentPreview).where(TorrentPreview.expires_at < now()))
         metadata_works = {e.work_id for e in db.scalars(select(ExternalIdentity).where(
             ExternalIdentity.scope.in_(["work", "season"]), ExternalIdentity.provider.in_(["tmdb", "bangumi"])))}
+        settings = dict(db.execute(select(Setting.key, Setting.value).where(
+            Setting.key.startswith("airing:") | Setting.key.startswith("metadata_refresh:"))).all())
         for work_id in metadata_works:
-            if overdue(get_setting(db, "metadata_refresh:" + work_id).get("checked_at"),
-                    60 if not get_setting(db, "airing:" + work_id) else 1440):
+            if overdue(settings.get("metadata_refresh:" + work_id, {}).get("checked_at"),
+                    60 if not settings.get("airing:" + work_id) else 1440):
                 enqueue(db, "refresh_metadata", {"work_id": work_id})
         for feed in db.scalars(select(Feed).where(Feed.enabled.is_(True))):
             if overdue(feed.last_checked, 30):

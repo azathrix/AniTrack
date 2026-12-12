@@ -80,3 +80,71 @@ def test_cancel_running_waits_before_deleting(client, tmp_path):
     thread.join()
     server.STOPS.pop(identity, None)
     assert not (tmp_path / identity).exists()
+
+
+def test_operator_cancel_keeps_receipt_and_rejects_implicit_restart(client, tmp_path):
+    identity = "f" * 32
+    data = b"video"
+    params = {"height": 1080, "suffix": ".mp4", "sha256": hashlib.sha256(data).hexdigest()}
+    assert client.put(f"/tasks/{identity}/input", params=params, content=data).status_code == 200
+    result = client.post(f"/tasks/{identity}/cancel")
+    assert result.json()["state"] == "cancelled"
+    assert not (tmp_path / identity / "input.mp4").exists()
+    assert (tmp_path / identity / "state.json").exists()
+    assert client.put(f"/tasks/{identity}/input", params=params, content=data).json()["state"] == "cancelled"
+    assert not (tmp_path / identity / "input.mp4").exists()
+    assert client.get(f"/tasks/{identity}/output").status_code == 409
+
+
+def test_operator_cancel_stops_worker_before_releasing_files(client, tmp_path):
+    identity = "9" * 32
+    server.write(identity, {"state": "running", "height": 1080})
+    (tmp_path / identity / "input.mp4").write_bytes(b"source")
+    stop = threading.Event()
+    server.STOPS[identity] = stop
+    server.BUSY.add(identity)
+    def finish():
+        assert stop.wait(3)
+        assert (tmp_path / identity / "input.mp4").exists()
+        server.BUSY.remove(identity)
+    thread = threading.Thread(target=finish)
+    thread.start()
+    try:
+        assert client.post(f"/tasks/{identity}/cancel").json()["state"] == "cancelled"
+        assert not (tmp_path / identity / "input.mp4").exists()
+    finally:
+        thread.join()
+        server.STOPS.pop(identity, None)
+
+
+def test_operator_cancel_retries_locked_cache_without_restarting(client, tmp_path, monkeypatch):
+    identity = "8" * 32
+    server.write(identity, {"state": "queued", "height": 1080})
+    cache = tmp_path / identity / "frames"
+    cache.mkdir()
+    remove = server.shutil.rmtree
+    def locked(path, *args, **kwargs):
+        raise PermissionError("busy")
+    monkeypatch.setattr(server.shutil, "rmtree", locked)
+    assert client.post(f"/tasks/{identity}/cancel").status_code == 503
+    state = server.read(identity)
+    assert state["state"] == "cancelled" and state["cleanup_pending"]
+    assert cache.exists()
+    monkeypatch.setattr(server.shutil, "rmtree", remove)
+    assert client.post(f"/tasks/{identity}/cancel").status_code == 200
+    assert not server.read(identity)["cleanup_pending"]
+    assert not cache.exists()
+
+
+def test_resume_input_checks_offset_and_full_hash(client, tmp_path):
+    identity = "f" * 32
+    data = b"input payload"
+    folder = tmp_path / identity
+    folder.mkdir()
+    (folder / "upload.part").write_bytes(data[:4])
+    path = "/tasks/" + identity
+    assert client.get(path).headers["Upload-Offset"] == "4"
+    params = {"height": 720, "suffix": ".mp4", "sha256": hashlib.sha256(data).hexdigest()}
+    assert client.put(path + "/input", params={**params, "offset": 6}, content=data[6:]).status_code == 409
+    assert client.put(path + "/input", params={**params, "offset": 4}, content=data[4:]).status_code == 200
+    assert (folder / "input.mp4").read_bytes() == data

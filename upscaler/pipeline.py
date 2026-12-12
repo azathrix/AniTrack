@@ -81,8 +81,11 @@ def encoder_args(settings):
     return encoder, ["-c:v", encoder, "-preset", settings.cpu_preset, "-crf", str(settings.quality)]
 
 
-def run_frames(source, target, width, original_height, height, output_width, scale, fps, duration, group, log, report):
-    settings = Settings(**json.loads(os.environ.get("UPSCALER_PERFORMANCE", "{}"))).validate(target.parent)
+def run_frames(source, target, width, original_height, height, output_width, scale, fps, duration, group, log, report, model=None):
+    options = json.loads(os.environ.get("UPSCALER_PERFORMANCE", "{}"))
+    if model:
+        options["model"] = model
+    settings = Settings(**options).validate(target.parent)
     # Anime 6B has native x4 weights; downsample only after inference, never pass it x2/x3.
     if settings.model == "realesrgan-x4plus-anime":
         scale = 4

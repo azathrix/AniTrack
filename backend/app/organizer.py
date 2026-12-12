@@ -2,16 +2,19 @@ import asyncio
 import os
 import re
 import shutil
+import time
+
+import httpx
 from pathlib import Path
 
 from sqlalchemy import select
 
-from .db import get_setting, session
+from .db import get_setting, session, set_setting
 from .media import SUBTITLE_EXTENSIONS, work_ids
 from .models import Episode, Library, MediaFile, OrganizationPlan, Season, Work, now
 from .network import client, provider_config
 from .nfo import write_nfo
-from .paths import checked_path, digest, safe_move
+from .paths import checked_path, digest, file_identity, safe_move
 
 
 def clean_name(value):
@@ -121,6 +124,35 @@ async def artwork(url: str, destination: Path):
                 temp.unlink(missing_ok=True)
 
 
+def _move_operation(operation, checkpoint, report):
+    source, target = checked_path(operation["source"]), checked_path(operation["target"])
+    if target.exists():
+        if operation.get("digest"):
+            if digest(target, lambda done, total: report("校验目标文件", done, total)) != operation["digest"]:
+                raise FileExistsError(f"目标已存在：{target.name}")
+            if source.exists() and digest(source, lambda done, total: report("校验源文件", done, total)) != operation["digest"]:
+                raise ValueError("源文件内容已变化")
+        elif operation.get("identity") and file_identity(target) == operation["identity"]:
+            if source.exists() and not source.samefile(target):
+                raise ValueError("源文件已被替换，保留文件并停止整理")
+        else:
+            raise FileExistsError(f"目标已存在：{target.name}")
+        if source.exists() and source != target:
+            source.unlink()
+        return
+    identity = file_identity(checked_path(source, True))
+    if operation.get("identity") and operation["identity"] != identity:
+        raise ValueError("源文件已变化，请重新预览")
+    operation["identity"] = identity
+    checkpoint()
+
+    def verified(value):
+        operation["digest"] = value
+        checkpoint()
+
+    safe_move(source, target, operation["size"], operation["mtime"], report=report, on_verified=verified)
+
+
 async def execute_plan(plan_id, report):
     with session() as db:
         plan = db.get(OrganizationPlan, plan_id)
@@ -132,13 +164,25 @@ async def execute_plan(plan_id, report):
             raise ValueError("请解决预览中的冲突后重新生成计划")
         entries = plan.entries
         plan.state = "running"
+    pending_images = {}
     for index, entry in enumerate(entries):
         if entry["status"] == "completed":
             continue
+        last_update = 0
+        def activity(phase, completed=0, total=0):
+            nonlocal last_update
+            timestamp = time.monotonic()
+            if entry.get("activity", {}).get("phase") == phase and timestamp - last_update < 1 and completed != total:
+                return
+            last_update = timestamp
+            entry["activity"] = {"phase": phase, "completed_bytes": completed, "total_bytes": total, "updated_at": now()}
+            _save(plan_id, entries)
+            percent = f" {min(100, round(completed / total * 100))}%" if total else ""
+            report(index / max(len(entries), 1), f"{phase}{percent} · {Path(entry['source']).name}")
         try:
             entry["status"] = "running"
             entry.pop("error", None)
-            _save(plan_id, entries)
+            activity("准备整理")
             with session() as db:
                 media = db.get(MediaFile, entry["file_id"])
                 if (media.work_id, media.season, media.episode) != (entry["work_id"], entry["season"], entry["episode"]):
@@ -146,20 +190,10 @@ async def execute_plan(plan_id, report):
             for operation in entry["operations"]:
                 if operation["done"]:
                     continue
-                source, target = checked_path(operation["source"]), checked_path(operation["target"])
-                if not operation.get("digest"):
-                    operation["digest"] = await asyncio.to_thread(digest, checked_path(source, True))
-                    _save(plan_id, entries)
-                # Recover an interrupted move only when the recorded content digest matches.
-                if target.exists() and await asyncio.to_thread(digest, target) == operation["digest"]:
-                    if source.exists() and source != target:
-                        if await asyncio.to_thread(digest, source) != operation["digest"]:
-                            raise ValueError("源文件内容已变化")
-                        source.unlink()
-                else:
-                    await asyncio.to_thread(safe_move, source, target, operation["size"], operation["mtime"])
+                await asyncio.to_thread(_move_operation, operation, lambda: _save(plan_id, entries), activity)
                 operation["done"] = True
                 _save(plan_id, entries)
+            activity("写入元数据")
             with session() as db:
                 media = db.get(MediaFile, entry["file_id"])
                 work = db.get(Work, media.work_id)
@@ -192,10 +226,22 @@ async def execute_plan(plan_id, report):
                 if work.kind == "tv" and season and season.poster:
                     images.append((season.poster, target.parent / "poster.jpg"))
             for url, destination in images:
-                await artwork(url, destination)
+                activity("保存图片")
+                if str(destination) in pending_images:
+                    continue
+                try:
+                    await artwork(url, destination)
+                except (OSError, ValueError, httpx.HTTPError) as exc:
+                    if not url:
+                        raise
+                    pending_images[str(destination)] = {"url": url, "error": str(exc)}
+                    with session() as db:
+                        key = "artwork:" + plan_id
+                        set_setting(db, key, {**get_setting(db, key), **pending_images})
             entry["status"] = "completed"
             entry["completed_at"] = now()
             entry.pop("error", None)
+            entry.pop("activity", None)
         except Exception as error:
             entry.update(status="failed", error=str(error))
             _save(plan_id, entries, "failed", str(error))

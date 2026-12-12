@@ -178,3 +178,128 @@ async def test_offline_node_waits_for_reconnect_without_losing_file(client, medi
         assert job.state == "queued" and job.payload["retry_at"] and "自动重连" in job.message
     assert media_fixture["source"].exists()
     assert client.post(f"/api/v1/upscale/tasks/{identity}/cancel").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_hidden_cancelled_job_cleanup_retries_and_checks_http_status(client, media_fixture, monkeypatch):
+    data = prepare(client, media_fixture)
+    identity = client.post("/api/v1/upscale/tasks", json=data).json()["job_ids"][0]
+    assert client.post(f"/api/v1/upscale/tasks/{identity}/cancel").status_code == 200
+    assert client.post(f"/api/v1/upscale/tasks/{identity}/cleanup").status_code == 200
+    calls = []
+    responses = [503, 200]
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(responses.pop(0), json={})
+    monkeypatch.setattr(upscale, "connection", lambda value: httpx.AsyncClient(
+        base_url="http://desktop", transport=httpx.MockTransport(handle)))
+    await upscale.reconcile_remote_tasks()
+    with db.session() as session:
+        job = session.get(Job, identity)
+        assert not job.payload.get("remote_cleanup_done")
+        assert job.payload["remote_cleanup_retry_at"]
+    await upscale.reconcile_remote_tasks()
+    assert len(calls) == 1  # Back off while offline; a failed HTTP response is not success.
+    with db.session() as session:
+        job = session.get(Job, identity)
+        job.payload = {**job.payload, "remote_cleanup_retry_at": ""}
+    await upscale.reconcile_remote_tasks()
+    await upscale.reconcile_remote_tasks()
+    assert calls == [("DELETE", f"/tasks/{identity}")] * 2
+    with db.session() as session:
+        assert session.get(Job, identity).payload["remote_cleanup_done"]
+    assert media_fixture["source"].exists()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_keeps_retryable_failures_and_uses_original_node(client, media_fixture, monkeypatch):
+    data = prepare(client, media_fixture)
+    identity = client.post("/api/v1/upscale/tasks", json=data).json()["job_ids"][0]
+    seen = []
+    def connection(value):
+        seen.append(value["url"])
+        return httpx.AsyncClient(base_url=value["url"], transport=httpx.MockTransport(lambda _: httpx.Response(404)))
+    monkeypatch.setattr(upscale, "connection", connection)
+    with db.session() as session:
+        job = session.get(Job, identity)
+        job.state = "failed"
+        job.payload = {**job.payload, "remote_node": {"url": "http://original", "secrets": "encrypted"}}
+    await upscale.reconcile_remote_tasks()
+    assert not seen
+    assert client.post(f"/api/v1/upscale/tasks/{identity}/cleanup").status_code == 200
+    await upscale.reconcile_remote_tasks()
+    assert seen == ["http://original"]
+
+
+@pytest.mark.asyncio
+async def test_node_side_cancel_is_acknowledged_without_upload_or_replace(client, media_fixture, monkeypatch):
+    data = prepare(client, media_fixture)
+    identity = client.post("/api/v1/upscale/tasks", json=data).json()["job_ids"][0]
+    original = media_fixture["source"].read_bytes()
+    calls = []
+    def handle(request):
+        calls.append(request.method)
+        assert request.method in {"GET", "DELETE"}
+        return httpx.Response(200, json={"state": "cancelled", "source_hash": hashlib.sha256(original).hexdigest()})
+    monkeypatch.setattr(upscale, "connection", lambda value: httpx.AsyncClient(
+        base_url="http://desktop", transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(upscale, "probe", AsyncMock(return_value=information()))
+    assert await upscale.process(identity, lambda *_: None) == {"cancelled": True}
+    assert calls[-1] == "DELETE"
+    assert media_fixture["source"].read_bytes() == original
+
+
+async def test_offline_preflight_policy_and_priority(client, media_fixture, monkeypatch):
+    data = prepare(client, media_fixture)
+    url = "/api/v1/upscale/policy/" + data["work_id"]
+    policy = {"height": 720, "model": "realesrgan-x4plus-anime"}
+    assert client.put(url, json=policy).status_code == 200
+    assert client.get(url).json() == policy
+    jid = client.post("/api/v1/upscale/tasks", json=data).json()["job_ids"][0]
+    assert client.post(f"/api/v1/upscale/tasks/{jid}/priority").status_code == 200
+    with db.session() as s:
+        payload = s.get(Job, jid).payload
+        assert payload["model"] == policy["model"] and payload["height"] == 720 and payload["priority"]
+    def offline(request):
+        raise httpx.ConnectError("offline")
+    monkeypatch.setattr(upscale, "connection", lambda _: httpx.AsyncClient(
+        base_url="http://desktop", transport=httpx.MockTransport(offline)))
+    monkeypatch.setattr(upscale, "digest", lambda _: pytest.fail("offline jobs must not hash media"))
+    with pytest.raises(httpx.ConnectError):
+        await upscale.process(jid, lambda *_: None)
+
+
+async def test_resume_transfer_and_expire_only_original(client, media_fixture, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.jobs import run_job
+    from app.maintenance import prune_history
+    data = prepare(client, media_fixture)
+    client.put("/api/v1/upscale/settings", json={"url": "http://desktop:8091", "retention_days": 1})
+    jid = client.post("/api/v1/upscale/tasks", json=data).json()["job_ids"][0]
+    source = media_fixture["source"]
+    original, output = source.read_bytes(), b"verified enhanced media"
+    partial = source.with_name(f".{source.stem}.{jid}.upscale-part{source.suffix}")
+    partial.write_bytes(output[:4])
+    uploaded = []
+    async def handle(req):
+        if req.method == "PUT":
+            assert req.url.params["offset"] == "2" and await req.aread() == original[2:]
+            uploaded.append(True)
+            return httpx.Response(200)
+        if req.method == "DELETE":
+            return httpx.Response(200)
+        if req.url.path.endswith("/output"):
+            assert req.headers["Range"] == "bytes=4-"
+            return httpx.Response(206, content=output[4:])
+        if not uploaded:
+            return httpx.Response(404, headers={"Upload-Offset": "2"})
+        return httpx.Response(200, json={"state": "completed", "size": len(output),
+            "source_hash": hashlib.sha256(original).hexdigest(), "sha256": hashlib.sha256(output).hexdigest()})
+    monkeypatch.setattr(upscale, "connection", lambda _: httpx.AsyncClient(
+        base_url="http://desktop", transport=httpx.MockTransport(handle)))
+    monkeypatch.setattr(upscale, "probe", AsyncMock(side_effect=[information(), information(1080)]))
+    await run_job(jid)
+    backup = source.with_name(f".{jid}.original{source.suffix}")
+    assert backup.read_bytes() == original and source.read_bytes() == output
+    prune_history(datetime.now(timezone.utc) + timedelta(days=2))
+    assert not backup.exists() and source.read_bytes() == output
