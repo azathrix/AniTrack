@@ -49,5 +49,5 @@ docker compose up -d
 
 1. 同步后端、前端、桌面包和锁文件的版本，重新导出 API，更新 Compose 标签、官网和发布说明。运行 `python desktop/check_version.py` 与项目测试。
 2. 在 Windows 构建机准备 Python 3.12、Node、带许可证的 FFmpeg 和 ffprobe。安装后端依赖、PyInstaller、Pillow 与 Playwright，构建 frontend。运行 `python desktop/build.py`，再到 desktop 执行 `npm ci`、`node node_modules/electron/install.js`、`npx --no-install electron-builder --win --x64 --publish never`。返回根目录执行 `python desktop/smoke.py`。
-3. 推送正式版标签后，Stable release 工作流构建客户端和两个多架构镜像，完成客户端启动验证后发布 Release 及校验文件。仓库需允许 Actions 写入 Packages 和 Releases，首次发布需核对两项 GHCR 包的公开可读性。
+3. 先推送 main，再单独推送正式版标签。Stable release 按标签对应的提交分别构建客户端和两个多架构镜像，客户端通过启动验证后独立发布 Release 及校验文件。已有标签缺少附件时，可在 Actions → Stable release 选择 main 手动运行以补发尚未创建的 Release。更新发布工作流也会检查当前版本的标签，已有正式 Release 不会被覆盖。仓库需允许 Actions 写入 Packages 和 Releases，首次发布需核对两项 GHCR 包的公开可读性。
 4. 在 GitHub 仓库的 Settings → Pages 将来源设为 GitHub Actions。Website 工作流只发布静态页面和图标。运行 `python site/build.py` 可在 .artifacts/site 预览产物。

@@ -1,6 +1,7 @@
 name: Verify
 on:
   push:
+    branches-ignore: [gh-pages]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -34,7 +35,7 @@ jobs:
         run: python scripts/e2e_server.py > /tmp/anitrick-e2e.log 2>&1 &
       - name: Wait for API
         run: curl --retry 20 --retry-delay 1 --retry-connrefused --fail http://127.0.0.1:8099/api/health
-      - run: pnpm test:e2e
+      - run: pnpm test:e2e --reporter=github
         working-directory: frontend
       - uses: actions/upload-artifact@v4
         if: always()
@@ -66,7 +67,13 @@ jobs:
           cache-to: type=gha,mode=max,scope=app-${{ matrix.arch }}
       - name: Start main container
         run: docker run -d --name anitrick-ci -p 127.0.0.1:8080:8080 -v anitrick-config:/config -v anitrick-media:/data anitrick:ci
-      - run: python3 scripts/container_smoke.py
+      - name: Test startup, backup and restart
+        run: |
+          set -o pipefail
+          python3 scripts/container_smoke.py 2>&1 | tee /tmp/smoke.log || {
+            echo "::error::Container smoke test failed at $(grep 'File .*container_smoke.py' /tmp/smoke.log | tail -1) $(tail -1 /tmp/smoke.log)"
+            exit 1
+          }
       - run: docker exec anitrick-ci ffprobe -version
       - uses: docker/build-push-action@v6
         with:

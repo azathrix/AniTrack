@@ -1,4 +1,5 @@
 """CI smoke test against the real container, including a persistent restart."""
+import http.client
 import http.cookiejar
 import json
 import subprocess
@@ -23,7 +24,7 @@ def healthy():
         try:
             request("/api/health")
             return
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.RemoteDisconnected):
             time.sleep(2)
     raise RuntimeError("Container did not become healthy")
 
